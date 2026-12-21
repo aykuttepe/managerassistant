@@ -273,6 +273,10 @@ fn read_node(el: &IUIAutomationElement, depth: u32) -> RawNode {
             is_password,
             is_offscreen: el.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false),
             is_enabled: el.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(false),
+            has_focus: el
+                .CachedHasKeyboardFocus()
+                .map(|b| b.as_bool())
+                .unwrap_or(false),
             value: None,
             text: None,
             rect,
@@ -317,6 +321,7 @@ fn inspect(automation: &IUIAutomation, hwnd_value: i64) -> AppResult<RawSnapshot
             UIA_IsEnabledPropertyId,
             UIA_BoundingRectanglePropertyId,
             UIA_ValueValuePropertyId,
+            UIA_HasKeyboardFocusPropertyId,
         ] {
             req.AddProperty(prop).map_err(plat)?;
         }

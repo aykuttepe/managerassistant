@@ -120,6 +120,8 @@ mod tests {
             depth: 1,
             enabled: true,
             rect: Rect::default(),
+            has_content: false,
+            focused: false,
         };
         Observation {
             id: "obs-1".into(),

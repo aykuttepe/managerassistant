@@ -39,6 +39,8 @@ pub struct RawNode {
     pub is_password: bool,
     pub is_offscreen: bool,
     pub is_enabled: bool,
+    /// Klavye odağı bu denetimde mi (UIA HasKeyboardFocus).
+    pub has_focus: bool,
     pub value: Option<String>,
     pub text: Option<String>,
     pub rect: Rect,
@@ -56,6 +58,13 @@ pub struct Target {
     pub depth: u32,
     pub enabled: bool,
     pub rect: Rect,
+    /// Denetimin boş olmayan bir değeri veya metni var. `value` adla aynıysa atılır; bu bayrak
+    /// o durumda da içeriğin varlığını korur (ör. içeriği "Text Editor" olan belge).
+    #[serde(default)]
+    pub has_content: bool,
+    /// Klavye odağı bu denetimde.
+    #[serde(default)]
+    pub focused: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,16 +187,19 @@ pub fn build_targets(raw: Vec<RawNode>) -> (Vec<Target>, usize, bool) {
             continue;
         }
         let name = sanitize(&node.name, MAX_FIELD_CHARS);
-        let value = node
+        let raw_value = node
             .value
             .as_deref()
             .map(|v| sanitize(v, MAX_FIELD_CHARS))
-            .filter(|v| !v.is_empty() && *v != name);
-        let text = node
+            .filter(|v| !v.is_empty());
+        let raw_text = node
             .text
             .as_deref()
             .map(|t| sanitize(t, MAX_FIELD_CHARS))
-            .filter(|t| !t.is_empty() && Some(t) != value.as_ref() && *t != name);
+            .filter(|t| !t.is_empty());
+        let has_content = raw_value.is_some() || raw_text.is_some();
+        let value = raw_value.filter(|v| *v != name);
+        let text = raw_text.filter(|t| Some(t) != value.as_ref() && *t != name);
 
         let has_text = !name.is_empty() || value.is_some() || text.is_some();
         if !has_text && !is_interactive(node.control_type_id) {
@@ -213,6 +225,8 @@ pub fn build_targets(raw: Vec<RawNode>) -> (Vec<Target>, usize, bool) {
             depth: node.depth,
             enabled: node.is_enabled,
             rect: node.rect,
+            has_content,
+            focused: node.has_focus,
         });
     }
     (targets, redacted, truncated)
@@ -241,6 +255,20 @@ mod tests {
     fn sanitize_truncates_on_char_boundary() {
         let s = sanitize("çğüşöı", 3);
         assert_eq!(s, "çğü…");
+    }
+
+    #[test]
+    fn content_equal_to_name_keeps_has_content_and_focus() {
+        let mut same = node(50030, "Text Editor");
+        same.value = Some("Text Editor".into());
+        same.has_focus = true;
+        let mut empty = node(50030, "Text Editor");
+        empty.value = Some("   ".into());
+        let (targets, _, _) = build_targets(vec![same, empty]);
+        // Değer adla aynı olduğu için atılır ama içerik var sayılır; odak korunur.
+        assert_eq!(targets[0].value, None);
+        assert!(targets[0].has_content && targets[0].focused);
+        assert!(!targets[1].has_content && !targets[1].focused);
     }
 
     #[test]

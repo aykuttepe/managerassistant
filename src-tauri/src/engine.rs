@@ -88,8 +88,8 @@ pub struct TaskOutcome {
 struct Progress {
     memory: Memory,
     steps: u32,
-    /// finish kontrolü için doğrulanmış son yazmalar (pencere başına bir).
-    written: Vec<agent::Written>,
+    /// Görev sırasında uygulama başlatıldı mı (finish kanıtı seçimi için).
+    launched: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -493,10 +493,16 @@ impl AppState {
             );
             let mut checked = agent::validate_agent_step(raw, goal, &mem, &obs, prev_obs.as_ref());
             // Modelin "bitti" beyanı tek başına yeterli değil: yapısal ön koşullar yerelde denetlenir.
-            if matches!(checked, Ok(AgentStep::Finish { .. })) {
-                let (steps, written) = {
+            if let Ok(AgentStep::Finish { expect, .. }) = &checked {
+                let expect = expect.clone();
+                let (facts, written) = {
                     let p = progress.lock().unwrap_or_else(|p| p.into_inner());
-                    (p.steps, p.written.clone())
+                    let facts = agent::TaskFacts {
+                        steps: p.steps,
+                        launched: p.launched,
+                        extracted: !p.memory.saved.is_empty(),
+                    };
+                    (facts, p.memory.written.clone())
                 };
                 let mut seen = vec![(hwnd, obs.clone())];
                 for w in &written {
@@ -506,7 +512,7 @@ impl AppState {
                         seen.push((w.hwnd, o));
                     }
                 }
-                if let Err(errors) = agent::check_finish(steps, &written, &seen) {
+                if let Err(errors) = agent::check_finish(facts, &expect, &obs, &written, &seen) {
                     checked = Err(errors);
                 }
             }
@@ -535,7 +541,7 @@ impl AppState {
             let detail = action.describe();
             let pid = self.window_pid(hwnd)?;
             match action {
-                AgentStep::Finish { explanation } => {
+                AgentStep::Finish { explanation, .. } => {
                     event(step, "act", detail);
                     return Ok(("finished", explanation));
                 }
@@ -567,6 +573,7 @@ impl AppState {
                     previous = Some(hwnd);
                     hwnd = next;
                     record(format!("{detail}; yeni hedef pencere '{title}'"), vec![]);
+                    progress.lock().unwrap_or_else(|p| p.into_inner()).launched = true;
                 }
                 AgentStep::Click { rect, .. } => {
                     self.uia
@@ -575,7 +582,7 @@ impl AppState {
                     record(detail.clone(), vec![]);
                 }
                 AgentStep::TypeText {
-                    rect, text, name, ..
+                    rect, text, field, ..
                 } => {
                     self.uia
                         .act(
@@ -591,20 +598,27 @@ impl AppState {
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     // Sonuç geri okunur; doğrulanamazsa aynı metin yeniden yazılmaz.
                     let after = self.observe(hwnd).await?;
-                    if !agent::shows_text(&after, &text) {
-                        return Err(AppError::Policy(
-                            "yazılan metin pencerede doğrulanamadı; tekrar yazılmadı".into(),
-                        ));
+                    // Yalnızca hedeflenen alan sayılır; aynı penceredeki başka bir alan yetmez.
+                    match agent::field_shows_text(&after, &field, &text) {
+                        Some(true) => {}
+                        Some(false) => {
+                            return Err(AppError::Policy(
+                                "yazılan metin hedef alanda doğrulanamadı; tekrar yazılmadı".into(),
+                            ));
+                        }
+                        None => {
+                            return Err(AppError::Policy(
+                                "yazılan alan yeniden okunamadı; tekrar yazılmadı".into(),
+                            ));
+                        }
                     }
                     record(format!("{detail} (doğrulandı)"), vec![]);
                     let mut p = progress.lock().unwrap_or_else(|p| p.into_inner());
                     // Aynı alana yeniden yazmak öncekinin yerine geçer; diğer alanlar ayrı denetlenir.
-                    p.written.retain(|w| !(w.hwnd == hwnd && w.field == name));
-                    p.written.push(agent::Written {
-                        hwnd,
-                        field: name,
-                        text,
-                    });
+                    p.memory
+                        .written
+                        .retain(|w| !(w.hwnd == hwnd && w.field.same_field(&field)));
+                    p.memory.written.push(agent::Written { hwnd, field, text });
                 }
                 AgentStep::PressKeys { combo, .. } => {
                     self.uia
@@ -862,10 +876,11 @@ mod live {
         tokio::time::sleep(Duration::from_millis(400)).await;
         let after = s.observe(hwnd).await.expect("ikinci gözlem");
         assert!(contains_text(&after, TEXT), "yazılan metin geri okunamadı");
-        // Ajanın kullandığı doğrulama da (yalnızca düzenlenebilir alan içeriği) metni bulmalı.
-        assert!(
-            agent::shows_text(&after, TEXT),
-            "shows_text Not Defteri içeriğini bulamadı"
+        // Ajanın kullandığı doğrulama da (yalnızca hedeflenen alanın içeriği) metni bulmalı.
+        assert_eq!(
+            agent::field_shows_text(&after, &agent::FieldKey::of(edit), TEXT),
+            Some(true),
+            "hedef alan doğrulaması Not Defteri içeriğini bulamadı"
         );
     }
 
@@ -907,5 +922,273 @@ mod live {
             "Not Defteri'nde hata kodu yok"
         );
         assert!(!contains_text(&obs, "DEADBEEF"));
+    }
+
+    /// Yeni bir Not Defteri açar, politikadan geçirip seçer; pencereyi ve metin alanını döndürür.
+    async fn open_notepad(s: &AppState) -> (i64, Observation) {
+        let before: HashSet<i64> = s
+            .list_windows()
+            .await
+            .expect("pencere listesi")
+            .iter()
+            .map(|w| w.info.hwnd)
+            .collect();
+        s.uia
+            .act(
+                0,
+                0,
+                InputAction::Launch {
+                    exe: "notepad.exe".into(),
+                },
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("Not Defteri başlatılamadı");
+        let (hwnd, _) = s
+            .wait_new_window("notepad.exe", &before)
+            .await
+            .expect("Not Defteri penceresi politikadan geçmedi");
+        let obs = s.observe(hwnd).await.expect("gözlem");
+        (hwnd, obs)
+    }
+
+    fn document(obs: &Observation) -> crate::observation::Target {
+        obs.targets
+            .iter()
+            .find(|t| {
+                matches!(t.control_type.as_str(), "Edit" | "Document")
+                    && t.rect.right - t.rect.left > 50
+            })
+            .cloned()
+            .expect("metin alanı bulunamadı")
+    }
+
+    async fn type_into(s: &AppState, hwnd: i64, rect: crate::observation::Rect, text: &str) {
+        let pid = s.window_pid(hwnd).unwrap();
+        s.uia
+            .act(
+                hwnd,
+                pid,
+                InputAction::TypeText {
+                    rect,
+                    text: text.into(),
+                },
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("yazma başarısız");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+
+    async fn press(s: &AppState, hwnd: i64, vk: u16) {
+        let pid = s.window_pid(hwnd).unwrap();
+        let combo = agent::KeyCombo {
+            ctrl: false,
+            shift: false,
+            vk,
+        };
+        s.uia
+            .act(
+                hwnd,
+                pid,
+                InputAction::PressKeys { combo },
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("tuş başarısız");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    /// Ajanın type_text önerisini gerçek gözleme karşı doğrular.
+    fn propose_typing(obs: &Observation, goal: &str, text: &str) -> Result<AgentStep, Vec<String>> {
+        let raw = agent::RawAgentStep {
+            action: "type_text".into(),
+            target_id: Some(document(obs).id),
+            text: Some(text.into()),
+            keys: None,
+            app: None,
+            items: vec![],
+            question: None,
+            explanation: "test".into(),
+            expect: None,
+        };
+        agent::validate_agent_step(raw, goal, &Memory::default(), obs, None)
+    }
+
+    /// İçerik koruması gerçek Not Defteri'nde: dolu belgeye yazma ve karakter ekleyen tuş önerileri
+    /// reddedilir, boş belgeye yazma kabul edilir; içeriği alan adıyla aynı olan belge de dolu sayılır.
+    #[tokio::test]
+    #[ignore]
+    async fn live_agent_input_protects_existing_content() {
+        const EXISTING: &str = "Mevcut belge 42";
+        const GOAL: &str = "Not Defteri'ne 0x1234 yaz";
+        let s = state();
+
+        // 1) Boş belge: yazma önerisi kabul edilir.
+        let (hwnd, empty) = open_notepad(&s).await;
+        let doc = document(&empty);
+        eprintln!(
+            "boş belge: {:?} value={:?} text={:?}",
+            doc.name, doc.value, doc.text
+        );
+        assert!(
+            propose_typing(&empty, GOAL, "0x1234").is_ok(),
+            "boş belgeye yazma reddedildi"
+        );
+
+        // 2) Dolu belge: aynı öneri reddedilir.
+        type_into(&s, hwnd, doc.rect, EXISTING).await;
+        let filled = s.observe(hwnd).await.expect("gözlem");
+        let d = document(&filled);
+        eprintln!(
+            "dolu belge: {:?} value={:?} text={:?}",
+            d.name, d.value, d.text
+        );
+        let rejected = propose_typing(&filled, GOAL, "0x1234");
+        eprintln!("dolu belgeye öneri: {rejected:?}");
+        assert!(
+            rejected.as_ref().is_err_and(|e| e[0].contains("boş değil")),
+            "dolu belgeye yazma reddedilmedi"
+        );
+
+        // 3) Odaktaki dolu belgeye karakter ekleyen tuş önerisi reddedilir; gezinme tuşu serbest.
+        press(&s, hwnd, 0x24).await;
+        let focused = s.observe(hwnd).await.expect("gözlem");
+        let f = document(&focused);
+        eprintln!(
+            "odak: {} focused={} has_content={}",
+            f.id, f.focused, f.has_content
+        );
+        let keys = |k: &str| {
+            let raw = agent::RawAgentStep {
+                action: "press_keys".into(),
+                target_id: None,
+                text: None,
+                keys: Some(k.into()),
+                app: None,
+                items: vec![],
+                question: None,
+                explanation: "test".into(),
+                expect: None,
+            };
+            agent::validate_agent_step(raw, GOAL, &Memory::default(), &focused, None)
+        };
+        for k in ["space", "enter", "tab"] {
+            let r = keys(k);
+            eprintln!("{k} önerisi: {r:?}");
+            assert!(r.is_err(), "dolu belgeye '{k}' reddedilmedi");
+        }
+        assert!(keys("right").is_ok());
+        assert!(contains_text(&focused, EXISTING));
+
+        // 4) İçerik alan adıyla birebir aynıysa gözlem değeri atar; has_content yine dolu sayar.
+        let (hwnd2, empty2) = open_notepad(&s).await;
+        let doc2 = document(&empty2);
+        type_into(&s, hwnd2, doc2.rect, &doc2.name).await;
+        let same = s.observe(hwnd2).await.expect("gözlem");
+        let d2 = document(&same);
+        eprintln!(
+            "ad=içerik: name={:?} value={:?} text={:?}",
+            d2.name, d2.value, d2.text
+        );
+        let r = propose_typing(
+            &same,
+            &format!("Not Defteri'ne {} yaz", doc2.name),
+            &doc2.name,
+        );
+        eprintln!("ad=içerik belgeye öneri: {r:?}");
+        assert!(r.is_err(), "içeriği adla aynı belge boş sayıldı");
+    }
+
+    /// Tarayıcı adres çubuğu: dolu adres çubuğuna yazma önerisi reddedilir mi? Edge yoksa atlanır.
+    #[tokio::test]
+    #[ignore]
+    async fn live_agent_input_browser_address_bar() {
+        let s = state();
+        let before: HashSet<i64> = s
+            .list_windows()
+            .await
+            .expect("pencere listesi")
+            .iter()
+            .map(|w| w.info.hwnd)
+            .collect();
+        if s.uia
+            .act(
+                0,
+                0,
+                InputAction::Launch {
+                    exe: "msedge.exe".into(),
+                },
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .is_err()
+        {
+            eprintln!("ATLANDI: Edge başlatılamadı");
+            return;
+        }
+        let (hwnd, title) = match s.wait_new_window("msedge.exe", &before).await {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("ATLANDI: Edge penceresi yok: {e}");
+                return;
+            }
+        };
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let first = s.observe(hwnd).await.expect("gözlem");
+        eprintln!("edge: {title}");
+        report_address_bar(&first);
+        // Dolu adres çubuğu: bir sayfaya gidip yeniden dene.
+        if let Some(bar) = first
+            .targets
+            .iter()
+            .find(|t| t.name == "Address and search bar")
+        {
+            type_into(&s, hwnd, bar.rect, "example.com").await;
+            press(&s, hwnd, 0x0D).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let loaded = s.observe(hwnd).await.expect("gözlem");
+            eprintln!("sayfa sonrası: {}", loaded.window_title);
+            report_address_bar(&loaded);
+        }
+    }
+
+    fn report_address_bar(obs: &Observation) {
+        for t in obs
+            .targets
+            .iter()
+            .filter(|t| matches!(t.control_type.as_str(), "Edit" | "ComboBox" | "Document"))
+        {
+            let raw = agent::RawAgentStep {
+                action: "type_text".into(),
+                target_id: Some(t.id.clone()),
+                text: Some("youtube.com".into()),
+                keys: None,
+                app: None,
+                items: vec![],
+                question: None,
+                explanation: "test".into(),
+                expect: None,
+            };
+            let r = agent::validate_agent_step(
+                raw,
+                "Edge'de youtube.com adresine git",
+                &Memory::default(),
+                obs,
+                None,
+            );
+            eprintln!(
+                "{} {} {:?} value={:?} text={:?} -> {}",
+                t.id,
+                t.control_type,
+                t.name,
+                t.value,
+                t.text,
+                match &r {
+                    Ok(_) => "kabul".to_string(),
+                    Err(e) => format!("ret: {}", e.join("; ")),
+                }
+            );
+        }
     }
 }
