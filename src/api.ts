@@ -15,6 +15,7 @@ export const api = {
     invoke<string>("preview_prompt", { observationId, goal }),
   shortcut: () => invoke<string | null>("shortcut_label"),
   stopShortcut: () => invoke<string | null>("stop_shortcut_label"),
+  talkShortcut: () => invoke<string | null>("talk_shortcut_label"),
   runTask: (profile: Profile, goal: string, hwnd: number) =>
     invoke<TaskOutcome>("run_task", { profile, goal, hwnd }),
   defaultProfiles: () => invoke<ProfileInfo[]>("default_profiles"),

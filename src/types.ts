@@ -105,3 +105,11 @@ export interface TaskOutcome {
   steps: number;
   elapsed_ms: number;
 }
+
+/** Bas-konuş durumu. recording → transcribing → text | empty | error. */
+export interface VoiceEvent {
+  phase: "recording" | "transcribing" | "text" | "empty" | "error";
+  text: string;
+  /** Basış sırasında çalışan görev durdurulduysa kimliği. */
+  interrupted_task: string | null;
+}

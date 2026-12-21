@@ -7,6 +7,7 @@ mod platform;
 mod policy;
 mod providers;
 mod shortcut;
+mod speech;
 
 pub fn run() {
     let uia = platform::UiaHandle::spawn().expect("UI Automation başlatılamadı");
@@ -17,9 +18,11 @@ pub fn run() {
             Ok(())
         })
         .manage(engine::AppState::new(uia))
+        .manage(speech::Speech::default())
         .invoke_handler(tauri::generate_handler![
             shortcut::shortcut_label,
             shortcut::stop_shortcut_label,
+            shortcut::talk_shortcut_label,
             commands::preview_prompt,
             commands::default_profiles,
             commands::list_windows,

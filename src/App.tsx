@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Answer, ChromeButtons, Icon, Mark, Panel, Tool } from "./Controls";
-import { minimize, native, onSummon, onTaskEvent, passThrough, setLayout } from "./desktop";
+import { minimize, native, onSummon, onTaskEvent, onVoiceEvent, passThrough, setLayout } from "./desktop";
 import { api, errorText } from "./api";
 import type {
   ConnectionReport,
@@ -10,6 +10,7 @@ import type {
   ProviderKind,
   TaskEvent,
   TaskOutcome,
+  VoiceEvent,
   WindowEntry,
 } from "./types";
 
@@ -45,6 +46,8 @@ export default function App() {
   const [chosen, setChosen] = useState<WindowEntry | null>(null);
   const [suggestion, setSuggestion] = useState<number | null>(null);
   const [shortcut, setShortcut] = useState<string | null>(null);
+  const [talkKey, setTalkKey] = useState<string | null>(null);
+  const [voice, setVoice] = useState<VoiceEvent | null>(null);
   const [models, setModels] = useState<string[]>([]);
   const [preview, setPreview] = useState<string | null>(null);
   const field = useRef<HTMLInputElement>(null);
@@ -62,9 +65,22 @@ export default function App() {
       .catch(e => { if (alive) setError(errorText(e)); });
     api.shortcut().then(label => { if (alive) setShortcut(label); }).catch(() => {});
     api.stopShortcut().then(label => { if (alive) setStopKey(label); }).catch(() => {});
+    api.talkShortcut().then(label => { if (alive) setTalkKey(label); }).catch(() => {});
     if (!native) return () => { alive = false; };
     const progress = onTaskEvent<TaskEvent>(e => {
       if (alive) setEvents(list => [...list.slice(-7), e]);
+    });
+    // Bas-konuş: tanınan metin komut çubuğuna yazılır, Enter ile görev başlar. Yanlış tanınmış
+    // bir komut kendiliğinden otonom göreve dönüşmesin diye otomatik gönderilmez.
+    const speech = onVoiceEvent<VoiceEvent>(e => {
+      if (!alive) return;
+      setVoice(e.phase === "recording" || e.phase === "transcribing" ? e : null);
+      if (e.phase === "error") setError("Bas-konuş: " + e.text);
+      if (e.phase === "text") {
+        setGoal(e.text);
+        setProposal(null);
+        requestAnimationFrame(() => field.current?.focus());
+      }
     });
     const listener = onSummon(hwnd => {
       if (!alive || active.current) return;
@@ -76,6 +92,7 @@ export default function App() {
       alive = false;
       void listener.then(remove => remove());
       void progress.then(remove => remove());
+      void speech.then(remove => remove());
     };
   }, []);
 
@@ -392,7 +409,8 @@ export default function App() {
           {profileForm}
           {error && <p className="fault" role="alert">{error}</p>}
           <div className="pref-line">
-            <span>Göster / küçült　<kbd>{shortcut ?? "Görev çubuğu"}</kbd></span>
+            <span>Göster / küçült　<kbd>{shortcut ?? "Görev çubuğu"}</kbd>
+              {talkKey && <>　Bas-konuş　<kbd>{talkKey}</kbd></>}</span>
             <button className="primary" disabled={!!busy} onClick={dismiss}>Tamam</button>
           </div>
         </div>
@@ -431,7 +449,7 @@ export default function App() {
       <form onSubmit={e => { e.preventDefault(); if (!preview) void runAgent(); }}>
         <Mark active={!!busy} />
         <input aria-label="Komut" ref={field} value={goal} autoComplete="off" spellCheck={false}
-          placeholder={local ? "Ne yapayım?" : "Pencerede neyi bulayım?"} disabled={!!busy || !!preview}
+          placeholder={(local ? "Ne yapayım?" : "Pencerede neyi bulayım?") + (talkKey ? ` · Konuşmak için ${talkKey} basılı tut` : "")} disabled={!!busy || !!preview}
           onChange={e => { setGoal(e.target.value); setProposal(null); if (view === "result") dismiss(); }} />
         {busy ? <button type="button" className="send stopping" aria-label="Durdur" title="Durdur (Esc)"
           disabled={busy === "Pencere seçiliyor"} onClick={stop}><Icon name="stop" size={20}/></button> :
@@ -447,7 +465,9 @@ export default function App() {
           <Icon name={local ? "chip" : "cloud"}/><span>{local ? profile?.model?.split("/").pop() || "LM Studio" : "OpenAI · Bulut"}</span><Icon name="down" size={12}/></button>
         <div className="grow" data-tauri-drag-region />
         <span className="status" role="status" title={local && stopKey ? `Acil durdurma: ${stopKey}` : undefined}>
-          {busy || (local ? <>Otonom{stopKey && <> · <kbd>{stopKey}</kbd></>}</> : <><Icon name="read" size={14}/>Salt okunur</>)}</span>
+          {voice?.phase === "recording" ? <><Icon name="mic" size={14}/>Dinleniyor…</> :
+            voice?.phase === "transcribing" ? "Ses çözülüyor…" :
+            busy || (local ? <>Otonom{stopKey && <> · <kbd>{stopKey}</kbd></>}</> : <><Icon name="read" size={14}/>Salt okunur</>)}</span>
         <Tool title="Ayarlar" icon="settings" disabled={!!busy} onClick={() => view === "settings" ? dismiss() : openSettings()} />
         <ChromeButtons />
       </footer>

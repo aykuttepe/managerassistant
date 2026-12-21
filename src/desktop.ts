@@ -63,3 +63,5 @@ export function setLayout(next: Layout, sheetHeight = 0) {
   queue = queue.catch(() => {}).then(() => resize(next, height));
   return queue;
 }
+export const onVoiceEvent = <T,>(fn: (event: T) => void) =>
+  listen<T>("voice-event", event => fn(event.payload));

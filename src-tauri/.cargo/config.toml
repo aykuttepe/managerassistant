@@ -1,0 +1,9 @@
+# whisper-rs-sys, GGML_* ortam değişkenlerini whisper.cpp CMake'ine -D olarak geçirir.
+# GGML_NATIVE kapalı: derleyen makinenin CPU'suna özel komut seti kullanılmasın; ikili
+# AVX2/FMA/F16C destekleyen her x64 makinede çalışsın.
+[env]
+GGML_NATIVE = "OFF"
+GGML_AVX = "ON"
+GGML_AVX2 = "ON"
+GGML_FMA = "ON"
+GGML_F16C = "ON"
