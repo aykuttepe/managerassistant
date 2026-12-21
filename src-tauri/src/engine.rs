@@ -88,6 +88,8 @@ pub struct TaskOutcome {
 struct Progress {
     memory: Memory,
     steps: u32,
+    /// finish kontrolü için doğrulanmış son yazmalar (pencere başına bir).
+    written: Vec<agent::Written>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -489,8 +491,26 @@ impl AppState {
                     .take(60)
                     .collect::<String>()
             );
-            let action = match agent::validate_agent_step(raw, goal, &mem, &obs, prev_obs.as_ref())
-            {
+            let mut checked = agent::validate_agent_step(raw, goal, &mem, &obs, prev_obs.as_ref());
+            // Modelin "bitti" beyanı tek başına yeterli değil: yapısal ön koşullar yerelde denetlenir.
+            if matches!(checked, Ok(AgentStep::Finish { .. })) {
+                let (steps, written) = {
+                    let p = progress.lock().unwrap_or_else(|p| p.into_inner());
+                    (p.steps, p.written.clone())
+                };
+                let mut seen = vec![(hwnd, obs.clone())];
+                for w in &written {
+                    if !seen.iter().any(|(h, _)| *h == w.hwnd)
+                        && let Ok(o) = self.observe(w.hwnd).await
+                    {
+                        seen.push((w.hwnd, o));
+                    }
+                }
+                if let Err(errors) = agent::check_finish(steps, &written, &seen) {
+                    checked = Err(errors);
+                }
+            }
+            let action = match checked {
                 Ok(a) => {
                     rejections = 0;
                     a
@@ -554,7 +574,9 @@ impl AppState {
                         .await?;
                     record(detail.clone(), vec![]);
                 }
-                AgentStep::TypeText { rect, text, .. } => {
+                AgentStep::TypeText {
+                    rect, text, name, ..
+                } => {
                     self.uia
                         .act(
                             hwnd,
@@ -569,19 +591,20 @@ impl AppState {
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     // Sonuç geri okunur; doğrulanamazsa aynı metin yeniden yazılmaz.
                     let after = self.observe(hwnd).await?;
-                    let needle = policy::normalize(&text);
-                    let written = after.targets.iter().any(|t| {
-                        [Some(t.name.as_str()), t.value.as_deref(), t.text.as_deref()]
-                            .into_iter()
-                            .flatten()
-                            .any(|v| policy::normalize(v).contains(&needle))
-                    });
-                    if !written {
+                    if !agent::shows_text(&after, &text) {
                         return Err(AppError::Policy(
                             "yazılan metin pencerede doğrulanamadı; tekrar yazılmadı".into(),
                         ));
                     }
                     record(format!("{detail} (doğrulandı)"), vec![]);
+                    let mut p = progress.lock().unwrap_or_else(|p| p.into_inner());
+                    // Aynı alana yeniden yazmak öncekinin yerine geçer; diğer alanlar ayrı denetlenir.
+                    p.written.retain(|w| !(w.hwnd == hwnd && w.field == name));
+                    p.written.push(agent::Written {
+                        hwnd,
+                        field: name,
+                        text,
+                    });
                 }
                 AgentStep::PressKeys { combo, .. } => {
                     self.uia
@@ -839,6 +862,11 @@ mod live {
         tokio::time::sleep(Duration::from_millis(400)).await;
         let after = s.observe(hwnd).await.expect("ikinci gözlem");
         assert!(contains_text(&after, TEXT), "yazılan metin geri okunamadı");
+        // Ajanın kullandığı doğrulama da (yalnızca düzenlenebilir alan içeriği) metni bulmalı.
+        assert!(
+            agent::shows_text(&after, TEXT),
+            "shows_text Not Defteri içeriğini bulamadı"
+        );
     }
 
     /// Uçtan uca otonom görev: gerçek hata penceresinden kodu okur, Not Defteri'ni açar, kodu yazar.

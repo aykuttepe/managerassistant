@@ -30,7 +30,8 @@ aynen geçmelidir.
    - launch_app: app alanına izinli uygulama adını yaz. Uygulama açılınca yeni pencere hedef olur.
    - extract: ekrandaki bilgiyi items ile kaydet. value hedef metninden BİREBİR alıntıdır.
    - ask_user: ilerleyemiyorsan question ile kısa Türkçe soru sor.
-   - finish: amaç tamamlandıysa bitir.
+   - finish: amaç tamamlandıysa bitir. Hiç adım yapılmadıysa veya yazılan metin ekranda \
+görünmüyorsa finish reddedilir.
 4. Başka bir uygulamaya aktarılacak bilgiyi önce extract ile kaydet, sonra o uygulamayı aç. \
 <onceki_pencere> varsa önceki uygulamanın ekranıdır; oradaki bilgiyi p ile başlayan kimliklerle \
 (örnek: p3) extract edebilirsin. Diğer eylemler yalnızca <ekran> hedeflerine uygulanır.
@@ -260,6 +261,69 @@ pub fn agent_schema() -> Value {
 pub struct Memory {
     pub history: Vec<String>,
     pub saved: Vec<(String, String)>,
+}
+
+/// Geri okunarak doğrulanmış yazma. Pencere ve alan (hedef adı) başına yalnızca son yazma tutulur.
+#[derive(Debug, Clone)]
+pub struct Written {
+    pub hwnd: i64,
+    pub field: String,
+    pub text: String,
+}
+
+/// Metin (normalleştirilmiş hâliyle) düzenlenebilir bir alanın içeriğinde geçiyor mu.
+/// Etiketler, düğmeler ve durum çubuğu sayılmaz. Alan adı çoğu zaman etiketten gelir; yalnızca
+/// değer yoksa bakılır (gözlem, adla aynı olan değeri atar).
+pub fn shows_text(obs: &Observation, text: &str) -> bool {
+    let needle = policy::normalize(text);
+    !needle.is_empty()
+        && obs
+            .targets
+            .iter()
+            .filter(|t| EDITABLE.contains(&t.control_type.as_str()))
+            .any(|t| {
+                [
+                    t.value.as_deref(),
+                    t.text.as_deref(),
+                    t.value.is_none().then_some(t.name.as_str()),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|v| policy::normalize(v).contains(&needle))
+            })
+}
+
+/// Modelin finish önerisinin yapısal ön koşulları. "Amaç gerçekten tamamlandı mı" sorusunu
+/// yanıtlamaz; yalnızca modelin beyanını ekranla çelişen durumlarda reddeder:
+/// - en az bir adım uygulanmış olmalı,
+/// - her pencereye yapılan son yazma, o pencerenin güncel gözleminde hâlâ görünmeli.
+pub fn check_finish(
+    steps: u32,
+    written: &[Written],
+    seen: &[(i64, Observation)],
+) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    if steps == 0 {
+        errors.push(
+            "hiçbir adım uygulanmadan görev bitirilemez; bilgi gerekiyorsa extract veya ask_user kullan"
+                .to_string(),
+        );
+    }
+    for w in written {
+        let short: String = w.text.chars().take(40).collect();
+        match seen.iter().find(|(h, _)| *h == w.hwnd) {
+            Some((_, o)) if shows_text(o, &w.text) => {}
+            Some(_) => errors.push(format!(
+                "yazılan '{short}' metni pencerede artık görünmüyor"
+            )),
+            None => errors.push(format!("'{short}' yazılan pencere okunamıyor")),
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
 }
 
 /// Önceki pencerenin hedefleri `p` önekiyle yeniden adlandırılır (t3 → pt3 değil, p3).
@@ -672,6 +736,45 @@ mod tests {
         assert_eq!(msg.matches("</gecmis>").count(), 1);
         assert_eq!(msg.matches("</ekran>").count(), 1);
         assert_eq!(msg.matches("</onceki_pencere>").count(), 1);
+    }
+
+    #[test]
+    fn finish_needs_a_step_and_visible_writes() {
+        let w = |hwnd: i64, text: &str| Written {
+            hwnd,
+            field: "Metin Düzenleyici".into(),
+            text: text.into(),
+        };
+        // Adımsız bitirme reddedilir.
+        assert!(check_finish(0, &[], &[(1, obs())]).is_err());
+        assert!(check_finish(1, &[], &[(1, obs())]).is_ok());
+        // Yazılan metin güncel gözlemde görünmeli (büyük/küçük harf ve boşluk normalleştirilir).
+        let mut shown = obs();
+        shown.targets[2].value = Some("Hata: 0x80070643".into());
+        let seen = [(1, shown.clone())];
+        assert!(check_finish(2, &[w(1, "0x80070643")], &seen).is_ok());
+        assert!(check_finish(2, &[w(1, "0xDEADBEEF")], &seen).is_err());
+        // Yazılan pencere okunamıyorsa bitirme kabul edilmez.
+        assert!(check_finish(2, &[w(7, "0x80070643")], &seen).is_err());
+        let errors = check_finish(0, &[w(1, "yok")], &seen).unwrap_err();
+        assert_eq!(errors.len(), 2);
+        // Büyük/küçük harf ve boşluk farkı yok sayılır.
+        assert!(check_finish(2, &[w(1, "HATA:   0x80070643")], &seen).is_ok());
+    }
+
+    #[test]
+    fn written_text_is_only_read_from_editable_content() {
+        let mut o = obs();
+        // Etiket (t1), düğme (t2) ve değeri olan alanın etiketten gelen adı (t3) sayılmaz.
+        o.targets[2].value = Some("başka içerik".into());
+        for text in ["0x80070643", "Tamam", "Metin Düzenleyici"] {
+            assert!(!shows_text(&o, text), "{text}");
+        }
+        assert!(shows_text(&o, "başka içerik"));
+        // Değer adla aynıysa gözlem değeri atar; içerik o zaman yalnızca adda kalır.
+        o.targets[2].value = None;
+        o.targets[2].name = "yazılan metin".into();
+        assert!(shows_text(&o, "yazılan metin"));
     }
 
     #[test]
