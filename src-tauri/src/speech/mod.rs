@@ -40,7 +40,7 @@ pub struct VoiceEvent {
     /// recording | transcribing | text | empty | error
     pub phase: &'static str,
     pub text: String,
-    /// Basış sırasında çalışan görev durdurulduysa kimliği.
+    /// Basış sırasında çalışan görev duraklatıldıysa (veya zaten duraklatılmışsa) kimliği.
     pub interrupted_task: Option<String>,
 }
 

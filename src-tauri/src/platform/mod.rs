@@ -26,6 +26,25 @@ pub enum InputAction {
     Launch { exe: String },
 }
 
+/// Yerel tarih ve saat: (gün.ay.yıl, haftanın günü 0=Pazar, saat:dakika). Ajana güvenilir bilgi
+/// olarak verilir; model tarihi bilemez.
+pub fn local_now() -> Option<(String, u16, String)> {
+    #[cfg(windows)]
+    {
+        // SAFETY: Salt okunur sistem sorgusu.
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        Some((
+            format!("{:02}.{:02}.{}", t.wDay, t.wMonth, t.wYear),
+            t.wDayOfWeek,
+            format!("{:02}:{:02}", t.wHour, t.wMinute),
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Görevin kendi gönderdiği giriş dışında fiziksel fare/klavye hareketi oldu mu?
 /// `since` görev başlangıcının işaretidir (bkz. `input_mark`).
 pub fn foreign_input_since(since: u32) -> bool {

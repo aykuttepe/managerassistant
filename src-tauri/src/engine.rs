@@ -18,12 +18,47 @@ use crate::providers::{self, ConnectionReport, Profile, Usage};
 
 const MAX_OBSERVATIONS: usize = 8;
 
+/// Duraklatılmış görev bu süreden sonra devam ettirilemez.
+pub const PAUSE_TTL_SECS: u64 = 600;
+/// Sürdürmeden sonra fare hareketinin müdahale sayılmadığı süre.
+const RESUME_GRACE_MS: u64 = 1_500;
+/// Uygulama penceresi bekleme denemeleri (×250 ms): adımda 10 sn, devamda 2 sn.
+const LAUNCH_WAIT_TRIES: u32 = 40;
+const SETTLE_WAIT_TRIES: u32 = 8;
+/// Modele gösterilen en fazla geçilebilir pencere sayısı.
+const MAX_WINDOW_CHOICES: usize = 8;
+/// Görev açık bir pencere olmadan başladı: ekran boştur, ajan önce uygulama açar veya pencereye geçer.
+pub const NO_WINDOW: i64 = 0;
+
+/// Görevin (yeniden) başlatılma koşulları.
+struct Start {
+    /// Şimdiye kadar harcanan etkin süre.
+    active: Duration,
+    /// Bu süre boyunca fiziksel giriş müdahale sayılmaz; izleme sonunda yeniden başlar.
+    grace: Duration,
+}
+
 struct ActiveTask {
     id: String,
     cancel: Arc<Notify>,
     /// Platform iş parçacığındaki giriş döngüsü bu bayrağı her parçada denetler.
     flag: Arc<AtomicBool>,
     cancelled: bool,
+    /// İptal duraklatma için istendi; durdurma talebi bunu her zaman geçersiz kılar.
+    pause: bool,
+}
+
+/// Duraklatılmış veya kullanıcıya soru sorup bekleyen otonom görev: kaldığı yerden devam etmek
+/// için gereken her şey.
+struct Parked {
+    id: String,
+    /// Görev soru sorduysa yanıt zorunludur ve amaca 'Kullanıcı yanıtı' olarak eklenir.
+    asked: bool,
+    goal: String,
+    progress: Progress,
+    /// Şimdiye kadar harcanan etkin süre; duraklatma süresi sayılmaz.
+    active: Duration,
+    since: Instant,
 }
 
 #[derive(Default)]
@@ -33,12 +68,26 @@ struct Inner {
     observations: VecDeque<Observation>,
     seq: u64,
     task: Option<ActiveTask>,
+    parked: Option<Parked>,
 }
 
 impl Inner {
     fn next_id(&mut self, prefix: &str) -> String {
         self.seq += 1;
         format!("{prefix}-{}", self.seq)
+    }
+
+    fn activate(&mut self, id: String) -> (Arc<Notify>, Arc<AtomicBool>) {
+        let cancel = Arc::new(Notify::new());
+        let flag = Arc::new(AtomicBool::new(false));
+        self.task = Some(ActiveTask {
+            id,
+            cancel: cancel.clone(),
+            flag: flag.clone(),
+            cancelled: false,
+            pause: false,
+        });
+        (cancel, flag)
     }
 }
 
@@ -61,7 +110,7 @@ pub struct WindowEntry {
 pub struct TaskEvent {
     pub task_id: String,
     pub step: u32,
-    /// observe | think | act | rejected
+    /// observe | think | act | rejected | resume
     pub phase: &'static str,
     pub detail: String,
 }
@@ -75,7 +124,7 @@ pub struct SavedValue {
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskOutcome {
     pub task_id: String,
-    /// finished | asked | stopped | failed
+    /// finished | asked | paused | stopped | failed
     pub status: &'static str,
     pub message: String,
     pub saved: Vec<SavedValue>,
@@ -84,12 +133,39 @@ pub struct TaskOutcome {
     pub elapsed_ms: u64,
 }
 
-#[derive(Default)]
+/// Uygulanmış ama sonucu henüz kaydedilmemiş adım. Görev bu arada duraklatılırsa devamda
+/// tamamlanır: yeni pencere aranır veya yazılan metin hedef alanda doğrulanır.
+#[derive(Clone)]
+enum Pending {
+    Launch {
+        exe: String,
+        before: HashSet<i64>,
+        detail: String,
+    },
+    Type {
+        hwnd: i64,
+        field: agent::FieldKey,
+        text: String,
+        detail: String,
+    },
+}
+
+#[derive(Clone, Default)]
 struct Progress {
     memory: Memory,
     steps: u32,
     /// Görev sırasında uygulama başlatıldı mı (finish kanıtı seçimi için).
     launched: bool,
+    /// Reddedilenler dahil döngü turu; adım sınırı buna uygulanır ve devamda sıfırlanmaz.
+    rounds: u32,
+    /// Güncel hedef pencere ve (uygulama başlatıldıysa) bir önceki pencere.
+    hwnd: i64,
+    previous: Option<i64>,
+    /// Bir sonraki model çağrısına tek seferlik eklenecek not (ör. devam bildirimi).
+    notice: Option<String>,
+    /// Bu göreve eklenmiş ek talimat sayısı.
+    instructions: u32,
+    pending: Option<Pending>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -251,13 +327,7 @@ impl AppState {
                 ));
             }
             let id = inner.next_id("task");
-            let cancel = Arc::new(Notify::new());
-            inner.task = Some(ActiveTask {
-                id: id.clone(),
-                cancel: cancel.clone(),
-                flag: Arc::new(AtomicBool::new(false)),
-                cancelled: false,
-            });
+            let (cancel, _) = inner.activate(id.clone());
             (id, cancel, obs)
         };
 
@@ -297,14 +367,34 @@ impl AppState {
         })
     }
 
-    /// Aktif görevi hemen iptal eder ve kimliğini döner.
+    /// Aktif görevi hemen iptal eder; duraklatılmış görevi de siler. Etkilenen görevin kimliğini döner.
     pub fn cancel_current(&self) -> Option<String> {
         let mut inner = self.lock();
-        let task = inner.task.as_mut()?;
+        let parked = inner.parked.take().map(|p| p.id);
+        let Some(task) = inner.task.as_mut() else {
+            return parked;
+        };
         task.cancelled = true;
+        task.pause = false;
         task.flag.store(true, Ordering::SeqCst);
         // notify_one izin saklar: select! henüz beklemeye başlamadıysa da iptal kaçmaz.
         task.cancel.notify_one();
+        Some(task.id.clone())
+    }
+
+    /// Aktif görevi duraklatır: yarım kalan adım kesilir, görev durumu devam için saklanır.
+    /// Zaten duraklatılmış görev varsa onun kimliğini döner. Durdurma talebini geçersiz kılmaz.
+    pub fn pause_current(&self) -> Option<String> {
+        let mut inner = self.lock();
+        let Some(task) = inner.task.as_mut() else {
+            return inner.parked.as_ref().map(|p| p.id.clone());
+        };
+        if !task.cancelled {
+            task.cancelled = true;
+            task.pause = true;
+            task.flag.store(true, Ordering::SeqCst);
+            task.cancel.notify_one();
+        }
         Some(task.id.clone())
     }
 }
@@ -323,63 +413,226 @@ impl AppState {
         if goal.trim().is_empty() {
             return Err(AppError::Config("komut boş olamaz".into()));
         }
+        // Otonom görevde başlangıç penceresi elle seçilmek zorunda değil: listede olup politikadan
+        // geçen pencere (ör. kısayoldan önceki aktif pencere) burada seçilir. NO_WINDOW ile görev
+        // penceresiz başlar.
+        let unselected = {
+            let inner = self.lock();
+            hwnd != NO_WINDOW && inner.task.is_none() && !inner.selected.contains_key(&hwnd)
+        };
+        if unselected {
+            self.set_window_selected(hwnd, true)?;
+        }
         let (task_id, cancel, flag) = {
             let mut inner = self.lock();
             if inner.task.is_some() {
                 return Err(AppError::Busy("zaten çalışan bir görev var".into()));
             }
-            if !inner.selected.contains_key(&hwnd) {
-                return Err(AppError::Policy("önce hedef pencereyi seçin".into()));
+            if hwnd != NO_WINDOW && !inner.selected.contains_key(&hwnd) {
+                return Err(AppError::Policy("hedef pencere kullanılamıyor".into()));
             }
+            // Yeni komut duraklatılmış görevin yerine geçer.
+            inner.parked = None;
             let id = inner.next_id("task");
-            let cancel = Arc::new(Notify::new());
-            let flag = Arc::new(AtomicBool::new(false));
-            inner.task = Some(ActiveTask {
-                id: id.clone(),
-                cancel: cancel.clone(),
-                flag: flag.clone(),
-                cancelled: false,
-            });
+            let (cancel, flag) = inner.activate(id.clone());
             (id, cancel, flag)
         };
+        let progress = Progress {
+            hwnd,
+            ..Progress::default()
+        };
+        let start = Start {
+            active: Duration::ZERO,
+            grace: Duration::ZERO,
+        };
+        self.drive(profile, task_id, goal, progress, start, cancel, flag, emit)
+            .await
+    }
 
+    /// Duraklatılmış veya soru soran görevi kaldığı yerden sürdürür. Geçmiş, kayıtlı değerler,
+    /// hedef pencere, adım sayacı ve harcanan süre korunur; sınırlar toplam görev için geçerlidir.
+    /// Boş olmayan `instruction` amaca ek talimat, görev soru sorduysa yanıt olarak eklenir ve
+    /// amaçla aynı güvenle değerlendirilir. Soruya boş yanıt verilemez.
+    pub async fn resume_task(
+        &self,
+        profile: Profile,
+        instruction: String,
+        emit: &(dyn Fn(TaskEvent) + Send + Sync),
+    ) -> AppResult<TaskOutcome> {
+        let instruction = instruction.trim().to_string();
+        if instruction.chars().count() > agent::MAX_TEXT_CHARS {
+            return Err(AppError::Config(format!(
+                "ek talimat en fazla {} karakter olabilir",
+                agent::MAX_TEXT_CHARS
+            )));
+        }
+        let (parked, cancel, flag) = {
+            let mut inner = self.lock();
+            if inner.task.is_some() {
+                return Err(AppError::Busy("zaten çalışan bir görev var".into()));
+            }
+            let parked = inner.parked.take().ok_or_else(|| {
+                AppError::NotFound("devam ettirilecek duraklatılmış görev yok".into())
+            })?;
+            if parked.since.elapsed() > Duration::from_secs(PAUSE_TTL_SECS) {
+                return Err(AppError::Timeout(format!(
+                    "görev {} dakikadan uzun duraklatıldı; komutu yeniden verin",
+                    PAUSE_TTL_SECS / 60
+                )));
+            }
+            if parked.asked && instruction.is_empty() {
+                // Yanıt bekleniyor; görev saklı kalır.
+                inner.parked = Some(parked);
+                return Err(AppError::Config("asistanın sorusuna yanıt yazın".into()));
+            }
+            if !instruction.is_empty() && parked.progress.instructions >= agent::MAX_INSTRUCTIONS {
+                let limit = agent::MAX_INSTRUCTIONS;
+                // Talimat reddedildi; görev saklı kalır.
+                inner.parked = Some(parked);
+                return Err(AppError::Policy(format!(
+                    "bir göreve en fazla {limit} ek talimat veya yanıt verilebilir; yeni komut verin"
+                )));
+            }
+            let (cancel, flag) = inner.activate(parked.id.clone());
+            (parked, cancel, flag)
+        };
+        let Parked {
+            id,
+            asked,
+            mut goal,
+            mut progress,
+            active,
+            ..
+        } = parked;
+        let (notice, detail) = if asked {
+            goal = agent::with_answer(&goal, &instruction);
+            progress.instructions += 1;
+            (
+                "kullanıcı son sorunu yanıtladı; yanıt amaçtaki son 'Kullanıcı yanıtı' satırında, \
+                 ekranı yeniden değerlendir"
+                    .to_string(),
+                format!("yanıt: {instruction}"),
+            )
+        } else {
+            let mut notice = "kullanıcı görevi duraklatıp devam ettirdi".to_string();
+            if !instruction.is_empty() {
+                goal = agent::with_instruction(&goal, &instruction);
+                progress.instructions += 1;
+                notice.push_str(" ve amaca ek talimat ekledi");
+            }
+            notice.push_str(
+                "; duraklatma anındaki adım yarım kalmış olabilir, ekranı yeniden değerlendir",
+            );
+            let detail = if instruction.is_empty() {
+                "devam ediliyor".into()
+            } else {
+                format!("ek talimat: {instruction}")
+            };
+            (notice, detail)
+        };
+        progress.notice = Some(notice);
+        emit(TaskEvent {
+            task_id: id.clone(),
+            step: progress.rounds,
+            phase: "resume",
+            detail,
+        });
+        // Sürdür düğmesine fareyle tıklanmış olabilir: elin fareden çekilmesi müdahale sayılmasın.
+        let start = Start {
+            active,
+            grace: Duration::from_millis(RESUME_GRACE_MS),
+        };
+        self.drive(profile, id, goal, progress, start, cancel, flag, emit)
+            .await
+    }
+
+    /// Görevi kayıtlı denetimin altında yürütür; duraklatılırsa durumunu saklar.
+    #[allow(clippy::too_many_arguments)]
+    async fn drive(
+        &self,
+        profile: Profile,
+        task_id: String,
+        goal: String,
+        progress: Progress,
+        start: Start,
+        cancel: Arc<Notify>,
+        flag: Arc<AtomicBool>,
+        emit: &(dyn Fn(TaskEvent) + Send + Sync),
+    ) -> AppResult<TaskOutcome> {
         let started = Instant::now();
-        // Komutu gönderen Enter'ın bırakılması müdahale sayılmasın.
-        let mark = platform::input_mark().wrapping_add(300);
+        let active_before = start.active;
+        let remaining = Duration::from_secs(agent::MAX_ACTIVE_SECS).saturating_sub(active_before);
         let watch = async {
+            // Komutu gönderen Enter'ın bırakılması müdahale sayılmasın. Tolerans süresince imlecin
+            // yeri ve zaman işareti yenilenir; izleme imlecin son bırakıldığı yerden başlar.
+            let mut mark = platform::input_mark().wrapping_add(300);
             loop {
                 tokio::time::sleep(Duration::from_millis(150)).await;
+                if started.elapsed() < start.grace {
+                    mark = platform::input_mark().wrapping_add(300);
+                    continue;
+                }
                 if platform::foreign_input_since(mark) {
                     break;
                 }
             }
         };
-        let progress = Mutex::new(Progress::default());
+        let progress = Mutex::new(progress);
         let result = tokio::select! {
-            r = self.agent_loop(&task_id, &profile, &goal, hwnd, &flag, &progress, emit) => r,
+            r = self.agent_loop(&task_id, &profile, &goal, &flag, &progress, emit) => r,
             _ = cancel.notified() => Err(AppError::Cancelled),
             _ = watch => Err(AppError::Interrupted),
-            _ = tokio::time::sleep(Duration::from_secs(agent::MAX_ACTIVE_SECS)) => Err(
+            _ = tokio::time::sleep(remaining) => Err(
                 AppError::Timeout(format!("{} saniyelik görev süresi doldu", agent::MAX_ACTIVE_SECS)),
             ),
         };
         // Yarım kalan giriş döngüsü varsa bir sonraki parçada durur.
         flag.store(true, Ordering::SeqCst);
-        {
+        let active = active_before + started.elapsed();
+        let mut progress = progress.into_inner().unwrap_or_else(|p| p.into_inner());
+        progress.notice = None;
+        let (paused, stop_requested) = {
             let mut inner = self.lock();
-            if inner.task.as_ref().is_some_and(|t| t.id == task_id) {
+            let request = inner
+                .task
+                .as_ref()
+                .filter(|t| t.id == task_id)
+                .map(|t| (t.cancelled, t.pause));
+            if request.is_some() {
                 inner.task = None;
             }
-        }
-        let progress = progress.into_inner().unwrap_or_else(|p| p.into_inner());
+            let paused = ends_paused(&result, request);
+            let stop_requested = matches!(request, Some((true, false)));
+            // Soru soran görev de yanıt beklemek üzere saklanır (durdurma talebi yoksa).
+            let asked = !stop_requested && matches!(&result, Ok(("asked", _)));
+            if paused || asked {
+                inner.parked = Some(Parked {
+                    id: task_id.clone(),
+                    asked,
+                    goal: goal.clone(),
+                    progress: progress.clone(),
+                    active,
+                    since: Instant::now(),
+                });
+            }
+            (paused, stop_requested)
+        };
         let (status, message) = match result {
-            Ok(done) => done,
-            Err(AppError::Cancelled) => ("stopped", "Görev durduruldu.".to_string()),
-            Err(AppError::Interrupted) => (
-                "stopped",
-                "Fare veya klavye hareketi algılandı; görev durduruldu. Kaldığı yerden devam etmez."
-                    .to_string(),
+            _ if paused => (
+                "paused",
+                format!(
+                    "Görev duraklatıldı. Ek talimat yazıp veya söyleyip Enter'a bas; boş Enter \
+                     kaldığı yerden sürdürür. {} dakika içinde devam edilmezse görev düşer.",
+                    PAUSE_TTL_SECS / 60
+                ),
             ),
+            // Soru metni arayüzde gösterilir; yanıt komut alanından resume_task ile gelir.
+            // Aynı anda durdurulan görevin sorusu saklanmadığı için yanıtlanamaz.
+            Ok(("asked", _)) if stop_requested => ("stopped", "Görev durduruldu.".to_string()),
+            Ok((status, message)) => (status, message),
+            Err(AppError::Cancelled | AppError::Interrupted) => {
+                ("stopped", "Görev durduruldu.".to_string())
+            }
             Err(e) => ("failed", e.to_string()),
         };
         Ok(TaskOutcome {
@@ -394,11 +647,14 @@ impl AppState {
                 .collect(),
             history: progress.memory.history,
             steps: progress.steps,
-            elapsed_ms: started.elapsed().as_millis() as u64,
+            elapsed_ms: active.as_millis() as u64,
         })
     }
 
     fn window_pid(&self, hwnd: i64) -> AppResult<u32> {
+        if hwnd == NO_WINDOW {
+            return Ok(0);
+        }
         self.lock()
             .selected
             .get(&hwnd)
@@ -412,7 +668,6 @@ impl AppState {
         task_id: &str,
         profile: &Profile,
         goal: &str,
-        mut hwnd: i64,
         flag: &Arc<AtomicBool>,
         progress: &Mutex<Progress>,
         emit: &(dyn Fn(TaskEvent) + Send + Sync),
@@ -442,21 +697,62 @@ impl AppState {
             p.steps += 1;
         };
 
-        let mut rejections = 0u32;
-        let mut feedback: Option<String> = None;
-        let mut previous: Option<i64> = None;
-        for step in 1..=agent::MAX_STEPS {
+        // Bu adım için art arda reddedilen öneriler ve gerekçeleri. Modele hepsi birlikte gider:
+        // sıcaklık 0'da aynı prompt aynı yanlış öneriyi üretir.
+        let mut rejected: Vec<String> = Vec::new();
+        let (mut hwnd, mut previous, mut feedback, pending) = {
+            let mut p = progress.lock().unwrap_or_else(|p| p.into_inner());
+            (p.hwnd, p.previous, p.notice.take(), p.pending.take())
+        };
+        if let Some(pending) = pending {
+            let note = self
+                .settle(pending, &mut hwnd, &mut previous, progress)
+                .await;
+            feedback = Some(match feedback {
+                Some(f) => format!("{f}; {note}"),
+                None => note,
+            });
+        }
+        loop {
+            let step = {
+                let mut p = progress.lock().unwrap_or_else(|p| p.into_inner());
+                if p.rounds >= agent::MAX_STEPS {
+                    break;
+                }
+                p.rounds += 1;
+                p.rounds
+            };
             event(step, "observe", "pencere okunuyor".into());
-            let obs = self.observe(hwnd).await?;
+            let obs = if hwnd == NO_WINDOW {
+                Observation {
+                    id: self.lock().next_id("obs"),
+                    hwnd: NO_WINDOW,
+                    pid: 0,
+                    window_title: "(açık pencere yok)".into(),
+                    targets: Vec::new(),
+                    truncated: false,
+                    redacted: 0,
+                    elapsed_ms: 0,
+                }
+            } else {
+                self.observe(hwnd).await?
+            };
             // Önceki pencere kapanmış olabilir; o durumda yalnızca güncel pencere gösterilir.
             let prev_obs = match previous {
                 Some(p) => self.observe(p).await.ok(),
                 None => None,
             };
             let mut mem = memory();
+            // Tarih/saat uygulamadan gelir (model bilemez); duraklatıp sürdürmede de güncel kalır.
+            mem.facts = platform::local_now()
+                .map(|(date, weekday, time)| agent::time_facts(&date, weekday, &time))
+                .unwrap_or_default();
             if let Some(f) = feedback.take() {
                 mem.history.push(f);
             }
+            // Kapanan pencereler seçimden düşsün; liste her adımda güncel izinli pencerelerden kurulur.
+            self.list_windows().await?;
+            mem.windows = self.window_choices(hwnd);
 
             event(step, "think", "model düşünüyor".into());
             let asked = Instant::now();
@@ -480,18 +776,9 @@ impl AppState {
                 }
             );
             let raw = agent::parse_agent_step(&text).map_err(AppError::Provider)?;
-            let proposal = format!(
-                "{} {} {}",
-                raw.action,
-                raw.target_id.as_deref().unwrap_or(""),
-                raw.text
-                    .as_deref()
-                    .unwrap_or("")
-                    .chars()
-                    .take(60)
-                    .collect::<String>()
-            );
+            let proposal = agent::proposal_summary(&raw);
             let mut checked = agent::validate_agent_step(raw, goal, &mem, &obs, prev_obs.as_ref());
+            checked = require_window(hwnd, checked);
             // Modelin "bitti" beyanı tek başına yeterli değil: yapısal ön koşullar yerelde denetlenir.
             if let Ok(AgentStep::Finish { expect, .. }) = &checked {
                 let expect = expect.clone();
@@ -516,27 +803,52 @@ impl AppState {
                     checked = Err(errors);
                 }
             }
-            let action = match checked {
-                Ok(a) => {
-                    rejections = 0;
-                    a
-                }
-                Err(errors) => {
-                    let why = errors.join("; ");
-                    event(
-                        step,
-                        "rejected",
-                        format!("{why} · öneri: {}", proposal.trim()),
-                    );
-                    rejections += 1;
-                    if rejections > agent::MAX_REJECTIONS {
-                        return Err(AppError::Policy(format!(
-                            "model geçersiz adım önermeyi sürdürdü: {why}"
-                        )));
+            // Reddedilen veya uygulanamayan öneri: gerekçe modele geri bildirim olarak döner ve aynı
+            // turda başka yol denenir; aynı öneri tekrarlanır veya ret sınırı aşılırsa kullanıcıya
+            // sorulur. Ret listesi yalnızca bir eylem başarıyla uygulanınca temizlenir.
+            macro_rules! reject {
+                ($why:expr) => {{
+                    let why: String = $why;
+                    event(step, "rejected", format!("{why} · öneri: {}", proposal.trim()));
+                    match on_rejection(&mut rejected, proposal.trim(), &why) {
+                        Ok(note) => {
+                            feedback = Some(match agent::finish_hint(&obs, &mem.written) {
+                                Some(hint) => format!("{note}. {hint}"),
+                                None => note,
+                            });
+                            continue;
+                        }
+                        Err(question) => {
+                            let detail = format!("soru: {question}");
+                            event(step, "act", detail.clone());
+                            progress
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .memory
+                                .history
+                                .push(detail);
+                            return Ok(("asked", question));
+                        }
                     }
-                    feedback = Some(format!("önceki öneri reddedildi: {why}"));
-                    continue;
-                }
+                }};
+            }
+            // Eylem uygulanırken çıkan kurtarılabilir hata görevi bitirmez, modele döner. Durdurma,
+            // müdahale ve güvenlik reddi her zaman görevi bitirir.
+            macro_rules! attempt {
+                ($result:expr) => {
+                    match $result {
+                        Ok(v) => v,
+                        Err(e) if recoverable(&e) => {
+                            progress.lock().unwrap_or_else(|p| p.into_inner()).pending = None;
+                            reject!(format!("eylem uygulanamadı: {e}"))
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+            }
+            let action = match checked {
+                Ok(a) => a,
+                Err(errors) => reject!(errors.join("; ")),
             };
             let detail = action.describe();
             let pid = self.window_pid(hwnd)?;
@@ -546,7 +858,14 @@ impl AppState {
                     return Ok(("finished", explanation));
                 }
                 AgentStep::AskUser { question } => {
-                    event(step, "act", detail);
+                    event(step, "act", detail.clone());
+                    // Soru güvenilmeyen geçmişte kalır; model yanıtın neye ait olduğunu oradan görür.
+                    progress
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .memory
+                        .history
+                        .push(detail);
                     return Ok(("asked", question));
                 }
                 AgentStep::Extract { items } => {
@@ -561,40 +880,101 @@ impl AppState {
                         .iter()
                         .map(|w| w.hwnd)
                         .collect();
-                    self.uia
-                        .act(
-                            hwnd,
-                            pid,
-                            InputAction::Launch { exe: exe.clone() },
-                            flag.clone(),
-                        )
-                        .await?;
-                    let (next, title) = self.wait_new_window(&exe, &before).await?;
-                    previous = Some(hwnd);
+                    progress.lock().unwrap_or_else(|p| p.into_inner()).pending =
+                        Some(Pending::Launch {
+                            exe: exe.clone(),
+                            before: before.clone(),
+                            detail: detail.clone(),
+                        });
+                    attempt!(
+                        self.uia
+                            .act(
+                                hwnd,
+                                pid,
+                                InputAction::Launch { exe: exe.clone() },
+                                flag.clone(),
+                            )
+                            .await
+                    );
+                    // Yeni pencere yükseltilmiş çıkarsa (Policy) ona dokunulmaz; model başka yol dener.
+                    let (next, title) = match self
+                        .wait_new_window(&exe, &before, LAUNCH_WAIT_TRIES)
+                        .await
+                    {
+                        Err(AppError::Policy(why)) => {
+                            progress.lock().unwrap_or_else(|p| p.into_inner()).pending = None;
+                            reject!(format!("açılan pencere otomasyon dışı: {why}"))
+                        }
+                        other => attempt!(other),
+                    };
+                    previous = (hwnd != NO_WINDOW).then_some(hwnd);
                     hwnd = next;
                     record(format!("{detail}; yeni hedef pencere '{title}'"), vec![]);
-                    progress.lock().unwrap_or_else(|p| p.into_inner()).launched = true;
+                    let mut p = progress.lock().unwrap_or_else(|p| p.into_inner());
+                    p.launched = true;
+                    p.hwnd = hwnd;
+                    p.previous = previous;
+                    p.pending = None;
+                }
+                AgentStep::SwitchWindow {
+                    hwnd: next, pid, ..
+                } => {
+                    // Liste modelin yanıtı sırasında değişmiş olabilir: pencere hâlâ izinli, aynı
+                    // sürece ait ve seçilebilir olmalı. Odak, sonraki girdi eyleminde verilir.
+                    self.list_windows().await?;
+                    let still = self
+                        .lock()
+                        .listed
+                        .get(&next)
+                        .is_some_and(|w| w.pid == pid && policy::check_window_selectable(w).is_ok());
+                    // Geçilen pencere seçime eklenir ki gözlem ve girdi eylemleri onu kabul etsin.
+                    if !still || self.set_window_selected(next, true).is_err() {
+                        feedback = Some(
+                            "geçilmek istenen pencere artık izinli değil veya kapandı; listeye yeniden bak"
+                                .into(),
+                        );
+                        event(step, "rejected", format!("pencere kullanılamıyor · {detail}"));
+                        continue;
+                    }
+                    previous = (hwnd != NO_WINDOW).then_some(hwnd);
+                    hwnd = next;
+                    record(detail.clone(), vec![]);
+                    let mut p = progress.lock().unwrap_or_else(|p| p.into_inner());
+                    p.launched = true;
+                    p.hwnd = hwnd;
+                    p.previous = previous;
                 }
                 AgentStep::Click { rect, .. } => {
-                    self.uia
-                        .act(hwnd, pid, InputAction::Click { rect }, flag.clone())
-                        .await?;
+                    attempt!(
+                        self.uia
+                            .act(hwnd, pid, InputAction::Click { rect }, flag.clone())
+                            .await
+                    );
                     record(detail.clone(), vec![]);
                 }
                 AgentStep::TypeText {
                     rect, text, field, ..
                 } => {
-                    self.uia
-                        .act(
+                    progress.lock().unwrap_or_else(|p| p.into_inner()).pending =
+                        Some(Pending::Type {
                             hwnd,
-                            pid,
-                            InputAction::TypeText {
-                                rect,
-                                text: text.clone(),
-                            },
-                            flag.clone(),
-                        )
-                        .await?;
+                            field: field.clone(),
+                            text: text.clone(),
+                            detail: detail.clone(),
+                        });
+                    attempt!(
+                        self.uia
+                            .act(
+                                hwnd,
+                                pid,
+                                InputAction::TypeText {
+                                    rect,
+                                    text: text.clone(),
+                                },
+                                flag.clone(),
+                            )
+                            .await
+                    );
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     // Sonuç geri okunur; doğrulanamazsa aynı metin yeniden yazılmaz.
                     let after = self.observe(hwnd).await?;
@@ -619,14 +999,18 @@ impl AppState {
                         .written
                         .retain(|w| !(w.hwnd == hwnd && w.field.same_field(&field)));
                     p.memory.written.push(agent::Written { hwnd, field, text });
+                    p.pending = None;
                 }
                 AgentStep::PressKeys { combo, .. } => {
-                    self.uia
-                        .act(hwnd, pid, InputAction::PressKeys { combo }, flag.clone())
-                        .await?;
+                    attempt!(
+                        self.uia
+                            .act(hwnd, pid, InputAction::PressKeys { combo }, flag.clone())
+                            .await
+                    );
                     record(detail.clone(), vec![]);
                 }
             }
+            rejected.clear();
             event(
                 step,
                 "act",
@@ -640,9 +1024,103 @@ impl AppState {
         )))
     }
 
-    /// Başlatılan uygulamanın yeni penceresini bekler ve politikadan geçirerek seçer.
-    async fn wait_new_window(&self, exe: &str, before: &HashSet<i64>) -> AppResult<(i64, String)> {
-        for _ in 0..40 {
+    /// Ajanın geçebileceği pencereler: listedeki (görünür, kendi penceremiz hariç) ve politikadan
+    /// geçen (yükseltilmiş/yetkisi belirsiz değil) tüm pencereler, şimdiki hedef dışında. Elle seçim
+    /// gerekmez. Sıra başlığa göredir ki kimlikler adımlar arasında mümkün olduğunca aynı kalsın.
+    fn window_choices(&self, current: i64) -> Vec<agent::WindowChoice> {
+        let mut list: Vec<WindowInfo> = self
+            .lock()
+            .listed
+            .values()
+            .filter(|w| w.hwnd != current && policy::check_window_selectable(w).is_ok())
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| a.title.cmp(&b.title).then(a.hwnd.cmp(&b.hwnd)));
+        list.into_iter()
+            .take(MAX_WINDOW_CHOICES)
+            .enumerate()
+            .map(|(i, w)| agent::WindowChoice {
+                id: format!("w{}", i + 1),
+                hwnd: w.hwnd,
+                pid: w.pid,
+                title: w.title,
+                process: w.process_name,
+            })
+            .collect()
+    }
+
+    /// Duraklatma anında yarım kalan adımı tamamlar ve modele gidecek notu döner.
+    async fn settle(
+        &self,
+        pending: Pending,
+        hwnd: &mut i64,
+        previous: &mut Option<i64>,
+        progress: &Mutex<Progress>,
+    ) -> String {
+        match pending {
+            Pending::Launch {
+                exe,
+                before,
+                detail,
+            } => match self.wait_new_window(&exe, &before, SETTLE_WAIT_TRIES).await {
+                Ok((next, title)) => {
+                    *previous = (*hwnd != NO_WINDOW).then_some(*hwnd);
+                    *hwnd = next;
+                    let mut p = progress.lock().unwrap_or_else(|p| p.into_inner());
+                    p.memory
+                        .history
+                        .push(format!("{detail}; yeni hedef pencere '{title}'"));
+                    p.steps += 1;
+                    p.launched = true;
+                    p.hwnd = next;
+                    p.previous = *previous;
+                    "duraklatma anında başlatılan uygulamanın penceresi bulundu ve hedef yapıldı"
+                        .into()
+                }
+                Err(_) => {
+                    "duraklatma anındaki uygulama başlatma tamamlanmadı; yeni pencere bulunamadı".into()
+                }
+            },
+            Pending::Type {
+                hwnd: target,
+                field,
+                text,
+                detail,
+            } => {
+                let shown = match self.observe(target).await {
+                    Ok(after) => agent::field_shows_text(&after, &field, &text),
+                    Err(_) => None,
+                };
+                if shown != Some(true) {
+                    return "duraklatma anındaki yazma yarıda kesildi; alan kısmi metin içerebilir \
+                            ve yeniden yazılamaz"
+                        .into();
+                }
+                let mut p = progress.lock().unwrap_or_else(|p| p.into_inner());
+                p.memory.history.push(format!("{detail} (doğrulandı)"));
+                p.steps += 1;
+                p.memory
+                    .written
+                    .retain(|w| !(w.hwnd == target && w.field.same_field(&field)));
+                p.memory.written.push(agent::Written {
+                    hwnd: target,
+                    field,
+                    text,
+                });
+                "duraklatma anındaki yazma tamamlanmış ve hedef alanda doğrulandı".into()
+            }
+        }
+    }
+
+    /// Başlatılan uygulamanın yeni penceresini en fazla `tries` × 250 ms bekler ve politikadan
+    /// geçirerek seçer.
+    async fn wait_new_window(
+        &self,
+        exe: &str,
+        before: &HashSet<i64>,
+        tries: u32,
+    ) -> AppResult<(i64, String)> {
+        for _ in 0..tries {
             tokio::time::sleep(Duration::from_millis(250)).await;
             let list = self.list_windows().await?;
             if let Some(w) = list.iter().find(|w| {
@@ -658,8 +1136,42 @@ impl AppState {
             }
         }
         Err(AppError::Timeout(format!(
-            "'{exe}' penceresi 10 saniyede açılmadı"
+            "'{exe}' penceresi {} saniyede açılmadı",
+            tries / 4
         )))
+    }
+}
+
+/// Reddedilen öneriyi bu adımın ret listesine ekler. `Ok`: modele gidecek, o ana kadarki tüm
+/// retleri içeren geri bildirim (sıcaklık 0'da aynı prompt aynı öneriyi üretir). `Err`: aynı öneri
+/// tekrarlandı veya ret sınırı aşıldı; görev bitmez, kullanıcıya sorulacak soru döner.
+fn on_rejection(rejected: &mut Vec<String>, proposal: &str, why: &str) -> Result<String, String> {
+    let line = format!("'{proposal}' → {why}");
+    let repeated = rejected.contains(&line);
+    rejected.push(line);
+    if repeated || rejected.len() as u32 > agent::MAX_REJECTIONS {
+        let why: String = why.chars().take(200).collect();
+        return Err(format!(
+            "Geçerli bir adım bulamadım ({why}). Nasıl devam edeyim?"
+        ));
+    }
+    Ok(format!(
+        "bu adım için reddedilen öneriler; bunları tekrarlama, farklı bir eylem seç veya \
+         ask_user ile sor: {}",
+        rejected.join(" | ")
+    ))
+}
+
+/// Görev duraklatılarak mı bitti? `request`: aktif görevin (iptal, duraklatma) talebi.
+/// Durdurma talebi her zaman kazanır (Ctrl ile başlayan durdurma kısayolu önce müdahale olarak
+/// algılanabilir); fiziksel müdahale veya duraklatma talebi görevi saklar. Görev kendi başına
+/// bittiyse veya başarısız olduysa (yarışta talepten önce) duraklatma yoktur.
+fn ends_paused<T>(result: &AppResult<T>, request: Option<(bool, bool)>) -> bool {
+    match (result, request) {
+        (_, Some((true, false))) => false,
+        (Err(AppError::Interrupted), _) => true,
+        (Err(AppError::Cancelled), Some((true, true))) => true,
+        _ => false,
     }
 }
 
@@ -672,6 +1184,125 @@ fn progress_last(progress: &Mutex<Progress>) -> String {
         .last()
         .cloned()
         .unwrap_or_default()
+}
+
+/// Eylem uygulanırken çıkan ve modele geri bildirim olarak dönebilecek hata: uygulama açılamadı,
+/// pencere zamanında gelmedi, işletim sistemi girdiyi reddetti. Durdurma/müdahale (görevi
+/// duraklatır), güvenlik reddi ve sağlayıcı hataları görevi bitirir.
+fn recoverable(e: &AppError) -> bool {
+    matches!(e, AppError::Platform(_) | AppError::Timeout(_))
+}
+
+/// Penceresiz başlangıçta girdi eylemlerinin uygulanacağı hedef yoktur; ajan önce uygulama açmalı
+/// veya pencereye geçmelidir.
+fn require_window(
+    hwnd: i64,
+    checked: Result<AgentStep, Vec<String>>,
+) -> Result<AgentStep, Vec<String>> {
+    match checked {
+        Ok(AgentStep::Click { .. } | AgentStep::TypeText { .. } | AgentStep::PressKeys { .. })
+            if hwnd == NO_WINDOW =>
+        {
+            Err(vec![
+                "açık pencere yok: önce launch_app ile uygulamayı aç veya switch_window ile pencereye geç"
+                    .into(),
+            ])
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_platform_and_timeout_errors_go_back_to_the_model() {
+        assert!(recoverable(&AppError::Platform("'chrome.exe' başlatılamadı (kod 2)".into())));
+        assert!(recoverable(&AppError::Timeout("pencere açılmadı".into())));
+        // Durdurma/müdahale görevi duraklatır veya bitirir; güvenlik reddi ve sağlayıcı hatası
+        // modelle pazarlık konusu değildir.
+        for e in [
+            AppError::Cancelled,
+            AppError::Interrupted,
+            AppError::Policy("odak değişti".into()),
+            AppError::Provider("x".into()),
+            AppError::Config("x".into()),
+        ] {
+            assert!(!recoverable(&e), "{e}");
+        }
+    }
+
+    #[test]
+    fn no_window_start_allows_only_launch_switch_and_talk() {
+        let keys = || {
+            Ok(AgentStep::PressKeys {
+                keys: "ctrl+s".into(),
+                combo: agent::KeyCombo { ctrl: true, shift: false, vk: 0x53 },
+            })
+        };
+        let launch = || {
+            Ok(AgentStep::LaunchApp { app: "notepad".into(), exe: "notepad.exe".into() })
+        };
+        let ask = || Ok(AgentStep::AskUser { question: "?".into() });
+        // Pencere yokken tuş/tıklama/yazma reddedilir, uygulama açma ve soru geçer.
+        assert!(require_window(NO_WINDOW, keys()).is_err());
+        assert!(require_window(NO_WINDOW, launch()).is_ok());
+        assert!(require_window(NO_WINDOW, ask()).is_ok());
+        // Pencere varken kural devreye girmez; önceki ret aynen korunur.
+        assert!(require_window(42, keys()).is_ok());
+        assert_eq!(require_window(NO_WINDOW, Err(vec!["x".into()])).unwrap_err(), vec!["x"]);
+    }
+
+    #[test]
+    fn stop_request_always_wins_over_pause() {
+        let interrupted: AppResult<()> = Err(AppError::Interrupted);
+        let cancelled: AppResult<()> = Err(AppError::Cancelled);
+        // Durdurma talebi varken müdahale de olsa görev durur.
+        assert!(!ends_paused(&interrupted, Some((true, false))));
+        assert!(!ends_paused(&cancelled, Some((true, false))));
+        // Fiziksel müdahale ve duraklatma talebi görevi saklar.
+        assert!(ends_paused(&interrupted, Some((false, false))));
+        assert!(ends_paused(&cancelled, Some((true, true))));
+        // Talep olmadan iptal (eski görev kaydı yok) durdurmadır.
+        assert!(!ends_paused(&cancelled, None));
+    }
+
+    #[test]
+    fn rejections_accumulate_and_repeat_asks_user() {
+        let mut list = Vec::new();
+        let first = on_rejection(&mut list, "click t21", "menü amaçta geçmiyor").unwrap();
+        let second = on_rejection(&mut list, "type_text t2 x", "alan dolu").unwrap();
+        // Her retten sonra prompt değişir: önceki ret de geri bildirimde kalır.
+        assert_ne!(first, second);
+        assert!(second.contains("click t21") && second.contains("type_text t2 x"));
+        // Aynı öneri aynı gerekçeyle tekrar gelirse beklemeden sorulur.
+        let q = on_rejection(&mut list, "click t21", "menü amaçta geçmiyor").unwrap_err();
+        assert!(q.contains("menü amaçta geçmiyor") && q.ends_with("Nasıl devam edeyim?"));
+    }
+
+    #[test]
+    fn too_many_distinct_rejections_ask_user() {
+        let mut list = Vec::new();
+        for i in 0..agent::MAX_REJECTIONS {
+            assert!(on_rejection(&mut list, &format!("click t{i}"), "x").is_ok());
+        }
+        let long = "y".repeat(500);
+        let q = on_rejection(&mut list, "click t99", &long).unwrap_err();
+        assert!(q.chars().count() < 260, "gerekçe kısaltılmalı");
+    }
+
+    #[test]
+    fn finished_or_failed_task_is_not_parked() {
+        let done: AppResult<(&str, String)> = Ok(("finished", String::new()));
+        let failed: AppResult<()> = Err(AppError::Policy("x".into()));
+        let timeout: AppResult<()> = Err(AppError::Timeout("x".into()));
+        for request in [None, Some((true, true)), Some((false, false))] {
+            assert!(!ends_paused(&done, request));
+            assert!(!ends_paused(&failed, request));
+            assert!(!ends_paused(&timeout, request));
+        }
+    }
 }
 
 /// Canlı uçtan uca testler: gerçek pencere, uygulamanın kendi seçim politikası ve gözlem akışı.
@@ -844,7 +1475,7 @@ mod live {
             .await
             .expect("Not Defteri başlatılamadı");
         let (hwnd, title) = s
-            .wait_new_window("notepad.exe", &before)
+            .wait_new_window("notepad.exe", &before, LAUNCH_WAIT_TRIES)
             .await
             .expect("Not Defteri penceresi politikadan geçmedi");
         eprintln!("hedef: {title} ({hwnd})");
@@ -882,6 +1513,56 @@ mod live {
             Some(true),
             "hedef alan doğrulaması Not Defteri içeriğini bulamadı"
         );
+    }
+
+    /// Açık ve izinli bir Not Defteri varken ajan yeni pencere açmaz, ona geçer.
+    #[tokio::test]
+    #[ignore]
+    async fn live_agent_writes_into_open_window() {
+        let s = state();
+        let windows = s.list_windows().await.expect("pencere listesi");
+        let w = windows
+            .iter()
+            .find(|w| w.info.title == TITLE)
+            .unwrap_or_else(|| panic!("'{TITLE}' penceresi açık değil"));
+        s.set_window_selected(w.info.hwnd, true)
+            .expect("politika hata penceresini reddetti");
+        let before: HashSet<i64> = windows.iter().map(|w| w.info.hwnd).collect();
+        s.uia
+            .act(
+                w.info.hwnd,
+                w.info.pid,
+                InputAction::Launch {
+                    exe: "notepad.exe".into(),
+                },
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("Not Defteri başlatılamadı");
+        let (np, _) = s
+            .wait_new_window("notepad.exe", &before, LAUNCH_WAIT_TRIES)
+            .await
+            .expect("Not Defteri penceresi");
+        let emit = |e: TaskEvent| eprintln!("[{}] {:<8} {}", e.step, e.phase, e.detail);
+        let out = s
+            .run_task(
+                lmstudio_profile(),
+                "Hata kodunu açık olan Not Defteri penceresine yaz, kaydetme".into(),
+                w.info.hwnd,
+                &emit,
+            )
+            .await
+            .expect("görev başlatılamadı");
+        eprintln!("{out:#?}");
+        let list = s.list_windows().await.expect("pencere listesi");
+        let notepads = list
+            .iter()
+            .filter(|w| w.info.process_name.eq_ignore_ascii_case("notepad.exe"))
+            .count();
+        let obs = s.observe(np).await.expect("Not Defteri gözlemi");
+        assert_eq!(notepads, 1, "yeni Not Defteri açılmamalıydı");
+        assert!(contains_text(&obs, ERROR_CODE), "açık Not Defteri'nde hata kodu yok");
+        assert_eq!(out.status, "finished", "{}", out.message);
     }
 
     /// Uçtan uca otonom görev: gerçek hata penceresinden kodu okur, Not Defteri'ni açar, kodu yazar.
@@ -945,7 +1626,7 @@ mod live {
             .await
             .expect("Not Defteri başlatılamadı");
         let (hwnd, _) = s
-            .wait_new_window("notepad.exe", &before)
+            .wait_new_window("notepad.exe", &before, LAUNCH_WAIT_TRIES)
             .await
             .expect("Not Defteri penceresi politikadan geçmedi");
         let obs = s.observe(hwnd).await.expect("gözlem");
@@ -1127,7 +1808,7 @@ mod live {
             eprintln!("ATLANDI: Edge başlatılamadı");
             return;
         }
-        let (hwnd, title) = match s.wait_new_window("msedge.exe", &before).await {
+        let (hwnd, title) = match s.wait_new_window("msedge.exe", &before, LAUNCH_WAIT_TRIES).await {
             Ok(w) => w,
             Err(e) => {
                 eprintln!("ATLANDI: Edge penceresi yok: {e}");

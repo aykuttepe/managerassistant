@@ -37,6 +37,10 @@ Remove-Item $pub -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $pub | Out-Null
 Copy-Item $exe "$pub\ma-tests.exe"
 Get-ChildItem (Split-Path $exe) -Filter *.dll | Copy-Item -Destination $pub
+# whisper.cpp dinamik CRT ister (MSVCP140.dll); standart kullanıcının PATH'inde VS yok. Yerel kopya.
+$crt64 = Get-ChildItem 'C:\host\vs\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT' -Directory -ErrorAction SilentlyContinue |
+    Select-Object -Last 1
+if ($crt64) { Copy-Item "$($crt64.FullName)\*.dll" $pub -Force }
 Set-Content -Path "$pub\model.txt" -Value $model -Encoding ascii
 
 function Invoke-AgentTest([string]$filter, $cred) {
@@ -68,6 +72,10 @@ Start-FakeWindows
 $cred = Get-TesterCredential
 $r = @{ model = $model }
 $r.input = Invoke-AgentTest 'live_agent_input' $cred
-if ($model) { $r.agent = Invoke-AgentTest 'live_agent_writes' $cred }
+if ($model) {
+    $r.agent = Invoke-AgentTest 'live_agent_writes_error_code' $cred
+    # Ayrı süreç: önceki testin açtığı Not Defteri kapatılır, pencere sayımı temiz başlar.
+    $r.switch = Invoke-AgentTest 'live_agent_writes_into_open_window' $cred
+}
 Stop-FakeWindows
 $r | ConvertTo-Json | Set-Content -Encoding utf8 "$out\agent-done.json"

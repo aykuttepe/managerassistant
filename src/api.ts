@@ -18,6 +18,9 @@ export const api = {
   talkShortcut: () => invoke<string | null>("talk_shortcut_label"),
   runTask: (profile: Profile, goal: string, hwnd: number) =>
     invoke<TaskOutcome>("run_task", { profile, goal, hwnd }),
+  resumeTask: (profile: Profile, instruction: string) =>
+    invoke<TaskOutcome>("resume_task", { profile, instruction }),
+  pauseTask: () => invoke<string | null>("pause_task"),
   defaultProfiles: () => invoke<ProfileInfo[]>("default_profiles"),
   listWindows: () => invoke<WindowEntry[]>("list_windows"),
   setWindowSelected: (hwnd: number, selected: boolean) =>

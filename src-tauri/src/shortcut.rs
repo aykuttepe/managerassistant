@@ -1,5 +1,6 @@
 //! Pencere odakta değilken de çalışan, yalnızca kayıtlı tuşları alan Windows kısayolları:
 //! komut çubuğunu aç/kapat, otonom görevi acil durdur ve bas-konuş (basılı tut, bırakınca çöz).
+//! Bas-konuş çalışan görevi durdurmaz, duraklatır: söylenen metin ek talimat olarak verilebilir.
 
 /// Kayıtlı kısayol etiketleri. Durdurma kısayolu yoksa otonom görev başlamaz.
 pub struct Shortcut {
@@ -112,18 +113,22 @@ pub fn install(app: &tauri::AppHandle) -> Shortcut {
             // SAFETY: msg tüm çağrı boyunca geçerli. HWND yalnızca pencere önerisi olarak iletilir.
             while unsafe { GetMessageW(&mut msg, None, WM_HOTKEY, WM_HOTKEY) }.0 > 0 {
                 if msg.wParam.0 == STOP as usize {
-                    if let Some(state) = app.try_state::<crate::engine::AppState>() {
-                        state.cancel_current();
+                    // Duraklatılmış görev de silinir; arayüz bunu bu bildirimden öğrenir.
+                    if let Some(id) = app
+                        .try_state::<crate::engine::AppState>()
+                        .and_then(|s| s.cancel_current())
+                    {
+                        let _ = app.emit("task-stopped", id);
                     }
                     continue;
                 }
                 if msg.wParam.0 == TALK as usize {
                     if let (Some((_, vk)), Some(window)) = (talk, app.get_webview_window("main")) {
-                        // Plan §2 Müdahale: bas-konuş çalışan görevi durdurur; yeni talimat
-                        // eski planın yerine geçer.
+                        // Plan §2 Müdahale: bas-konuş çalışan görevi duraklatır; söylenen metin
+                        // arayüzde ek talimat olarak gösterilir, kullanıcı Enter ile sürdürür.
                         let interrupted = app
                             .try_state::<crate::engine::AppState>()
-                            .and_then(|s| s.cancel_current());
+                            .and_then(|s| s.pause_current());
                         show(&window);
                         crate::speech::push_to_talk(app.clone(), vk, interrupted);
                     }

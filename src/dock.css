@@ -138,4 +138,6 @@ button.tool[aria-label="Uygulamayı kapat"]:hover:not(:disabled) { background: #
 .task-log li b { min-width: 18px; text-align: right; font-weight: 600; opacity: .6; }
 .task-log li.rejected { color: #ffb4a8; }
 .task-log li.think, .task-log li.observe { opacity: .6; }
+.task-log li.resume { color: var(--sub); font-style: italic; }
+.task-goal { margin: 0 0 8px; color: var(--sub); overflow-wrap: anywhere; }
 .status kbd { font-size: 11px; }

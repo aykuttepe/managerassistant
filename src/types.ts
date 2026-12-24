@@ -1,6 +1,6 @@
 // Rust tarafındaki serde türlerinin aynası. Kimlikleri Rust üretir; arayüz yalnızca geri iletir.
 
-export type ProviderKind = "lm_studio" | "open_ai";
+export type ProviderKind = "lm_studio" | "open_ai" | "deep_seek";
 
 export interface Profile {
   kind: ProviderKind;
@@ -12,6 +12,8 @@ export interface Profile {
 export interface ProfileInfo extends Profile {
   key_env: string;
   has_key: boolean;
+  /** Otonom görev bu profille açık mı: yerel her zaman, bulut yalnızca test bayrağıyla (Rust karar verir). */
+  autonomous: boolean;
 }
 
 export interface WindowEntry {
@@ -92,13 +94,14 @@ export interface AppError {
 export interface TaskEvent {
   task_id: string;
   step: number;
-  phase: "observe" | "think" | "act" | "rejected";
+  phase: "observe" | "think" | "act" | "rejected" | "resume";
   detail: string;
 }
 
 export interface TaskOutcome {
   task_id: string;
-  status: "finished" | "asked" | "stopped" | "failed";
+  /** paused: görev saklandı, resumeTask ile ek talimatla veya talimatsız sürdürülebilir. */
+  status: "finished" | "asked" | "paused" | "stopped" | "failed";
   message: string;
   saved: { label: string; value: string }[];
   history: string[];
@@ -110,6 +113,6 @@ export interface TaskOutcome {
 export interface VoiceEvent {
   phase: "recording" | "transcribing" | "text" | "empty" | "error";
   text: string;
-  /** Basış sırasında çalışan görev durdurulduysa kimliği. */
+  /** Basış sırasında çalışan görev duraklatıldıysa (veya zaten duraklatılmışsa) kimliği. */
   interrupted_task: string | null;
 }

@@ -16,6 +16,11 @@ Get-Process managerassistant, notepad -ErrorAction SilentlyContinue | Stop-Proce
 $app = 'C:\Users\Public\ma-app'
 New-Item -ItemType Directory $app -Force | Out-Null
 Copy-Item 'C:\ma-target\debug\managerassistant.exe' "$app\managerassistant.exe" -Force
+# whisper.cpp (C++) dinamik CRT ister (MSVCP140.dll); Sandbox'ta VC++ runtime yok. Uygulamaya yerel
+# kopya: x64 CRT DLL'leri exe'nin yanına (yalnızca test; kurulum paketi runtime'ı ayrıca sağlamalı).
+$crt64 = Get-ChildItem 'C:\host\vs\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT' -Directory -ErrorAction SilentlyContinue |
+    Select-Object -Last 1
+if ($crt64) { Copy-Item "$($crt64.FullName)\*.dll" $app -Force }
 Start-FakeWindows
 $cred = Get-TesterCredential
 Start-Process "$app\managerassistant.exe" -Credential $cred -WorkingDirectory $app

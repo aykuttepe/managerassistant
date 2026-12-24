@@ -1,5 +1,6 @@
 //! Model sağlayıcıları. Sağlayıcıların masaüstü yetkisi yoktur: yalnızca metin alır, metin döner.
 
+mod deepseek;
 mod lmstudio;
 mod openai;
 pub mod prompt;
@@ -17,6 +18,7 @@ use crate::policy::{self, RawStep};
 pub enum ProviderKind {
     LmStudio,
     OpenAi,
+    DeepSeek,
 }
 
 impl ProviderKind {
@@ -25,8 +27,24 @@ impl ProviderKind {
         match self {
             ProviderKind::LmStudio => "LMSTUDIO_API_KEY",
             ProviderKind::OpenAi => "OPENAI_API_KEY",
+            ProviderKind::DeepSeek => "DEEPSEEK_API_KEY",
         }
     }
+
+    /// Ekran içeriği her adımda bu sağlayıcıya gider mi (yerel değil mi)?
+    pub fn is_cloud(self) -> bool {
+        !matches!(self, ProviderKind::LmStudio)
+    }
+}
+
+/// Bulut modelle otonom görev yalnızca bu ortam değişkeni "1" ise açılır. Her adımda pencere
+/// içeriği sağlayıcıya gider ve bulut için onay modeli henüz yok: yalnızca sentetik verili test
+/// ortamı (sandbox) içindir.
+pub const CLOUD_AGENT_ENV: &str = "MA_ALLOW_CLOUD_AGENT";
+
+/// Profil otonom görev çalıştırabilir mi? Yerel model her zaman, bulut yalnızca test bayrağıyla.
+pub fn autonomous_allowed(kind: ProviderKind) -> bool {
+    !kind.is_cloud() || std::env::var(CLOUD_AGENT_ENV).is_ok_and(|v| v.trim() == "1")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,12 +62,15 @@ pub struct ProfileInfo {
     pub profile: Profile,
     pub key_env: &'static str,
     pub has_key: bool,
+    /// Otonom görev bu profille açık mı (bkz. `autonomous_allowed`).
+    pub autonomous: bool,
 }
 
 pub fn default_profiles() -> Vec<ProfileInfo> {
     let mk = |profile: Profile| ProfileInfo {
         key_env: profile.kind.key_env(),
         has_key: read_key(profile.kind).is_some(),
+        autonomous: autonomous_allowed(profile.kind),
         profile,
     };
     vec![
@@ -63,6 +84,12 @@ pub fn default_profiles() -> Vec<ProfileInfo> {
             kind: ProviderKind::OpenAi,
             base_url: "https://api.openai.com/v1".into(),
             model: String::new(),
+            timeout_secs: 60,
+        }),
+        mk(Profile {
+            kind: ProviderKind::DeepSeek,
+            base_url: "https://api.deepseek.com".into(),
+            model: "deepseek-flash".into(),
             timeout_secs: 60,
         }),
     ]
@@ -94,9 +121,10 @@ fn resolve(profile: &Profile) -> AppResult<Resolved> {
     let url = match profile.kind {
         ProviderKind::LmStudio => policy::check_local_endpoint(&profile.base_url)?,
         ProviderKind::OpenAi => policy::check_openai_endpoint(&profile.base_url)?,
+        ProviderKind::DeepSeek => policy::check_deepseek_endpoint(&profile.base_url)?,
     };
     let key = read_key(profile.kind);
-    if profile.kind == ProviderKind::OpenAi && key.is_none() {
+    if profile.kind.is_cloud() && key.is_none() {
         return Err(AppError::Config(format!(
             "{} ortam değişkeni tanımlı değil",
             profile.kind.key_env()
@@ -245,6 +273,13 @@ async fn complete(
                 .as_deref()
                 .ok_or_else(|| AppError::Config("anahtar yok".into()))?;
             openai::complete(http, &r.base, key, model, system, user, schema, timeout).await
+        }
+        ProviderKind::DeepSeek => {
+            let key = r
+                .key
+                .as_deref()
+                .ok_or_else(|| AppError::Config("anahtar yok".into()))?;
+            deepseek::complete(http, &r.base, key, model, system, user, schema, timeout).await
         }
     }
 }

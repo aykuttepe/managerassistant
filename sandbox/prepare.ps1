@@ -34,7 +34,7 @@ $wsb = @"
 <Configuration>
   <MemoryInMB>16384</MemoryInMB>
   <Networking>Enable</Networking>
-  <ClipboardRedirection>Disable</ClipboardRedirection>
+  <ClipboardRedirection>Enable</ClipboardRedirection>
   <PrinterRedirection>Disable</PrinterRedirection>
   <MappedFolders>
     <MappedFolder><HostFolder>$project</HostFolder><SandboxFolder>C:\ma</SandboxFolder><ReadOnly>false</ReadOnly></MappedFolder>

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Answer, ChromeButtons, Icon, Mark, Panel, Tool } from "./Controls";
-import { minimize, native, onSummon, onTaskEvent, onVoiceEvent, passThrough, setLayout } from "./desktop";
+import { minimize, native, onSummon, onTaskEvent, onTaskStopped, onVoiceEvent, passThrough, setLayout } from "./desktop";
 import { api, errorText } from "./api";
 import type {
   ConnectionReport,
@@ -17,6 +17,14 @@ import type {
 const PROVIDER_LABEL: Record<ProviderKind, string> = {
   lm_studio: "LM Studio (yerel)",
   open_ai: "OpenAI API",
+  deep_seek: "DeepSeek API (bulut)",
+};
+
+// Paylaşım önizlemesinde verinin gideceği yer.
+const CLOUD_NAME: Record<ProviderKind, string> = {
+  lm_studio: "LM Studio",
+  open_ai: "OpenAI",
+  deep_seek: "DeepSeek",
 };
 
 const DEFAULT_GOAL = "Hata kodunu ve açıklamasını bul";
@@ -24,9 +32,16 @@ const DEFAULT_GOAL = "Hata kodunu ve açıklamasını bul";
 const STATUS_LABEL: Record<TaskOutcome["status"], string> = {
   finished: "Görev tamamlandı",
   asked: "Asistanın sorusu var",
+  paused: "Görev duraklatıldı",
   stopped: "Görev durduruldu",
   failed: "Görev tamamlanamadı",
 };
+
+// Rust saklı görevi sildiyse duraklatılmış / soru soran sonuç artık sürdürülemez.
+function markStopped(o: TaskOutcome | null, id: string | null): TaskOutcome | null {
+  return o && o.task_id === id && (o.status === "paused" || o.status === "asked")
+    ? { ...o, status: "stopped", message: "Görev durduruldu." } : o;
+}
 
 export default function App() {
   const [profiles, setProfiles] = useState<ProfileInfo[]>([]);
@@ -42,6 +57,8 @@ export default function App() {
   const [view, setView] = useState<"bar" | "windows" | "settings" | "result" | "preview" | "task" | "developer">("bar");
   const [events, setEvents] = useState<TaskEvent[]>([]);
   const [outcome, setOutcome] = useState<TaskOutcome | null>(null);
+  // Çalışan veya duraklatılmış görevin ilk komutu ve eklenen talimatlar (komut alanı talimata açılır).
+  const [taskGoal, setTaskGoal] = useState<string[]>([]);
   const [stopKey, setStopKey] = useState<string | null>(null);
   const [chosen, setChosen] = useState<WindowEntry | null>(null);
   const [suggestion, setSuggestion] = useState<number | null>(null);
@@ -57,6 +74,15 @@ export default function App() {
   const layout = isDeveloper ? "developer" : view !== "bar" || error ? "panel" : "bar";
   const profile = profiles.find(p => p.kind === kind);
   const local = kind === "lm_studio";
+  // Otonom görev: yerel modelde her zaman, bulutta yalnızca test bayrağıyla (karar Rust'ta).
+  const autonomous = !!profile?.autonomous;
+  const paused = outcome?.status === "paused";
+  // Soru soran görev yanıt bekler; yanıt komut alanından verilir ve aynı görev sürer.
+  const asked = outcome?.status === "asked";
+  const resumable = paused || asked;
+  // Komut alanı yalnızca görev paneli açıkken saklı göreve gider; panel kapatılınca yeni komut
+  // yeni görev başlatır (Rust saklı görevi onun yerine bırakır).
+  const waiting = resumable && view === "task" && !busy;
   const valid = chosen && windows.find(w => w.hwnd === chosen.hwnd && w.pid === chosen.pid && w.selected && !w.blocked_reason);
 
   useEffect(() => {
@@ -69,6 +95,9 @@ export default function App() {
     if (!native) return () => { alive = false; };
     const progress = onTaskEvent<TaskEvent>(e => {
       if (alive) setEvents(list => [...list.slice(-7), e]);
+    });
+    const stopped = onTaskStopped(id => {
+      if (alive) setOutcome(o => markStopped(o, id));
     });
     // Bas-konuş: tanınan metin komut çubuğuna yazılır, Enter ile görev başlar. Yanlış tanınmış
     // bir komut kendiliğinden otonom göreve dönüşmesin diye otomatik gönderilmez.
@@ -92,6 +121,7 @@ export default function App() {
       alive = false;
       void listener.then(remove => remove());
       void progress.then(remove => remove());
+      void stopped.then(remove => remove());
       void speech.then(remove => remove());
     };
   }, []);
@@ -110,6 +140,11 @@ export default function App() {
     observer.observe(content);
     return () => observer.disconnect();
   }, [layout, view, error]);
+
+  // Görev yanıt veya talimat beklerken komut alanı odaklanır.
+  useEffect(() => {
+    if (waiting) field.current?.focus();
+  }, [waiting]);
 
   function dismiss() {
     setError(null);
@@ -157,11 +192,19 @@ export default function App() {
     }
   }
 
+  // Duraklatılmış veya yanıt bekleyen görevi siler; çalışan görev yoksa Rust saklı görevin kimliğini döner.
+  function endPaused() {
+    void api.cancelTask().catch(e => setError(errorText(e)));
+    setOutcome(o => o && (o.status === "paused" || o.status === "asked") ? { ...o, status: "stopped", message: "Görev durduruldu." } : o);
+    setGoal(taskGoal[0] ?? "");
+  }
+
   function stop() {
     if (!active.current || busy === "Pencere seçiliyor") return;
     // Otonom görev durdurulunca Rust yine bir sonuç döner; o sonuç gösterilir.
+    // Esc basışı önce müdahale sayılıp görevi duraklattıysa saklı görev burada silinir.
     if (busy === "Görev çalışıyor") {
-      void api.cancelTask().catch(e => setError(errorText(e)));
+      void api.cancelTask().then(id => setOutcome(o => markStopped(o, id))).catch(e => setError(errorText(e)));
       return;
     }
     ++revision.current;
@@ -293,26 +336,64 @@ export default function App() {
   // Yerel modelde komut otonom görev olarak çalışır. Bulutta ekran her adımda dışarı gideceği
   // için şimdilik önizlemeli tek adımlık okuma akışı kullanılır.
   function runAgent() {
+    if (waiting) return resumeAgent();
     if (active.current || !profile || !goal.trim()) return;
-    if (!local) return submit();
+    if (!autonomous) return submit();
     if (!profile.model.trim()) return openSettings();
-    if (!valid) return openWindows();
     setProposal(null);
     setOutcome(null);
     setEvents([]);
+    setTaskGoal([goal.trim()]);
     setView("task");
     return run("Pencere okunuyor", async current => {
       const list = await api.listWindows();
       if (!current()) return;
       applyList(list);
-      if (!list.some(w => w.hwnd === valid.hwnd && w.pid === valid.pid && w.selected && !w.blocked_reason))
-        throw new Error("Seçtiğin pencere artık kullanılamıyor. Yeniden seç.");
+      // Hedef: elle seçilen pencere; yoksa kısayoldan önceki aktif pencere; o da yoksa en üstteki
+      // uygun pencere (liste ön plandan arkaya sıralı). Hiçbiri yoksa görev penceresiz (0) başlar ve
+      // ajan önce uygulamayı açar. Rust başlangıç penceresini kendisi seçer.
+      const usable = (w: WindowEntry) => !w.blocked_reason;
+      const target = (valid && list.find(w => w.hwnd === valid.hwnd && w.pid === valid.pid && w.selected && usable(w)))
+        ?? list.find(w => w.hwnd === suggestion && usable(w))
+        ?? list.find(usable);
       setBusy("Görev çalışıyor");
       await passThrough(true);
       try {
-        const result = await api.runTask(profile, goal, valid.hwnd);
+        const result = await api.runTask(profile, goal, target?.hwnd ?? 0);
         if (!current()) return;
         setOutcome(result);
+        // Duraklayınca veya soru gelince komut alanı ek talimata / yanıta açılır.
+        if (result.status === "paused" || result.status === "asked") setGoal("");
+      } finally {
+        await passThrough(false).catch(() => {});
+      }
+    });
+  }
+
+  // Saklı görevi sürdürür; komut alanındaki metin ek talimat ya da (soru sorulduysa) yanıt olur.
+  function resumeAgent() {
+    if (active.current || !profile || !outcome) return;
+    if (!autonomous) return setError("Otonom görev bu profille sürdürülemez.");
+    const instruction = goal.trim();
+    const answering = outcome.status === "asked";
+    if (answering && !instruction) return;
+    const previous = outcome;
+    setView("task");
+    return run("Görev çalışıyor", async current => {
+      await passThrough(true);
+      try {
+        setOutcome(null);
+        const result = await api.resumeTask(profile, instruction);
+        if (!current()) return;
+        if (instruction) setTaskGoal(list => [...list, answering ? `Yanıt: ${instruction}` : instruction]);
+        setOutcome(result);
+        setGoal(result.status === "paused" || result.status === "asked" ? "" : taskGoal[0] ?? "");
+      } catch (e) {
+        // Talimat reddedildiyse görev Rust'ta duraklatılmış kalır; süre dolduysa veya bulunamadıysa düşmüştür.
+        const kind = (e as { kind?: string })?.kind;
+        if (current()) setOutcome(kind === "policy" || kind === "config" || kind === "busy" ? previous
+          : { ...previous, status: "stopped", message: "Görev sürdürülemedi." });
+        throw e;
       } finally {
         await passThrough(false).catch(() => {});
       }
@@ -324,10 +405,10 @@ export default function App() {
   );
   const sorted = [...windows].sort((a, b) => Number(b.hwnd === suggestion) - Number(a.hwnd === suggestion));
   const cloudPreview = preview && <div className="cloud-review">
-    <p>Komutun ve aşağıdaki pencere metni OpenAI’a gönderilecek.</p>
+    <p>Komutun ve aşağıdaki pencere metni şu sağlayıcıya gönderilecek: <b>{CLOUD_NAME[kind]}</b>.</p>
     <pre>{preview}</pre>
     <div className="row"><button onClick={() => isDeveloper ? setPreview(null) : dismiss()}>Vazgeç</button>
-      <button className="primary" onClick={() => submit(isDeveloper, true)}>OpenAI’a gönder</button></div>
+      <button className="primary" onClick={() => submit(isDeveloper, true)}>Gönder: {CLOUD_NAME[kind]}</button></div>
   </div>;
 
   const profileForm = <fieldset className="profile-form" disabled={!!busy || !!preview}>
@@ -430,12 +511,19 @@ export default function App() {
       view === "preview" ? <Panel title="Paylaşım önizlemesi" dismiss={dismiss}>{cloudPreview}</Panel> :
       view === "task" ? <Panel title={outcome ? STATUS_LABEL[outcome.status] : "Görev çalışıyor"} dismiss={dismiss}
         tools={outcome && <span className="timing">{outcome.steps} adım · {(outcome.elapsed_ms / 1000).toLocaleString("tr-TR", {maximumFractionDigits: 1})} sn</span>}>
-        {!outcome && <p>Durdurmak için <kbd>{stopKey ?? "Esc"}</kbd>, fareyi oynatmak veya bir tuşa basmak yeterli.</p>}
+        {taskGoal.length > 0 && <p className="task-goal">{taskGoal[0]}{taskGoal.slice(1).map((t, i) =>
+          <span key={i}><br/>+ {t}</span>)}</p>}
+        {!outcome && <p>Duraklatmak için fareyi oynat, bir tuşa bas{talkKey && <> veya <kbd>{talkKey}</kbd> ile konuş</>}; durdurmak için <kbd>{stopKey ?? "Esc"}</kbd>.</p>}
         <ol className="task-log">
           {(outcome && !events.length ? outcome.history.map((detail, i) => ({ step: i + 1, phase: "act", detail })) : events)
             .map((e, i) => <li key={i} className={e.phase}><b>{e.step}</b> {e.detail}</li>)}
         </ol>
         {outcome && <p className={outcome.status === "failed" ? "fault" : ""} role="status">{outcome.message}</p>}
+        {resumable && !busy && <div className="row">
+          <button onClick={endPaused}>Görevi bitir</button>
+          <button className="primary" disabled={asked && !goal.trim()} onClick={() => void resumeAgent()}>
+            {asked ? "Yanıtla ve sürdür" : goal.trim() ? "Talimatla sürdür" : "Sürdür"}</button>
+        </div>}
         {outcome && outcome.saved.length > 0 && <dl className="answer">{outcome.saved.map((s, i) =>
           <div key={i}><dt>{s.label.replaceAll("_", " ")}</dt><dd>{s.value}</dd></div>)}</dl>}
       </Panel> :
@@ -449,25 +537,29 @@ export default function App() {
       <form onSubmit={e => { e.preventDefault(); if (!preview) void runAgent(); }}>
         <Mark active={!!busy} />
         <input aria-label="Komut" ref={field} value={goal} autoComplete="off" spellCheck={false}
-          placeholder={(local ? "Ne yapayım?" : "Pencerede neyi bulayım?") + (talkKey ? ` · Konuşmak için ${talkKey} basılı tut` : "")} disabled={!!busy || !!preview}
+          placeholder={waiting && asked ? "Soruya yanıt yaz, Enter ile sürdür" + (talkKey ? ` · ${talkKey} ile söyle` : "")
+            : waiting ? "Ek talimat yaz veya boş bırakıp Enter ile sürdür" + (talkKey ? ` · ${talkKey} ile söyle` : "")
+            : (autonomous ? "Ne yapayım?" : "Pencerede neyi bulayım?") + (talkKey ? ` · Konuşmak için ${talkKey} basılı tut` : "")} disabled={!!busy || !!preview}
           onChange={e => { setGoal(e.target.value); setProposal(null); if (view === "result") dismiss(); }} />
         {busy ? <button type="button" className="send stopping" aria-label="Durdur" title="Durdur (Esc)"
           disabled={busy === "Pencere seçiliyor"} onClick={stop}><Icon name="stop" size={20}/></button> :
           <button className="send" type="submit" aria-label="Gönder" title="Gönder (Enter)"
-            disabled={!goal.trim() || !!preview || !profile}><Icon name="up" size={21}/></button>}
+            disabled={(!goal.trim() && !(waiting && paused)) || !!preview || !profile}><Icon name="up" size={21}/></button>}
       </form>
       <footer>
-        <button className="mini source" title={valid?.title ?? "Pencere seç"} disabled={!!busy}
+        <button className="mini source" title={valid?.title ?? (autonomous ? "Hedef pencere otomatik seçilir" : "Pencere seç")} disabled={!!busy}
           onClick={() => view === "windows" ? dismiss() : openWindows()}>
-          <Icon name="screen" /><span>{valid?.title ?? "Pencere seç"}</span><Icon name="down" size={12}/></button>
+          <Icon name="screen" /><span>{valid?.title ?? (autonomous ? "Otomatik" : "Pencere seç")}</span><Icon name="down" size={12}/></button>
         <button className="mini model" title={profile?.model || PROVIDER_LABEL[kind]} disabled={!!busy}
           onClick={() => view === "settings" ? dismiss() : openSettings()}>
-          <Icon name={local ? "chip" : "cloud"}/><span>{local ? profile?.model?.split("/").pop() || "LM Studio" : "OpenAI · Bulut"}</span><Icon name="down" size={12}/></button>
+          <Icon name={local ? "chip" : "cloud"}/><span>{local ? profile?.model?.split("/").pop() || "LM Studio" : `${profile?.model || PROVIDER_LABEL[kind]} · Bulut`}</span><Icon name="down" size={12}/></button>
         <div className="grow" data-tauri-drag-region />
-        <span className="status" role="status" title={local && stopKey ? `Acil durdurma: ${stopKey}` : undefined}>
+        <span className="status" role="status" title={autonomous && stopKey ? `Acil durdurma: ${stopKey}` : undefined}>
           {voice?.phase === "recording" ? <><Icon name="mic" size={14}/>Dinleniyor…</> :
             voice?.phase === "transcribing" ? "Ses çözülüyor…" :
-            busy || (local ? <>Otonom{stopKey && <> · <kbd>{stopKey}</kbd></>}</> : <><Icon name="read" size={14}/>Salt okunur</>)}</span>
+            busy || (resumable && view !== "task" ? <button type="button" className="mini" title="Görev panelini aç"
+              onClick={() => setView("task")}>{paused ? "Duraklatıldı" : "Yanıt bekliyor"} · göster</button>
+              : paused ? "Duraklatıldı" : asked ? "Yanıt bekliyor" : autonomous ? <>Otonom{stopKey && <> · <kbd>{stopKey}</kbd></>}</> : <><Icon name="read" size={14}/>Salt okunur</>)}</span>
         <Tool title="Ayarlar" icon="settings" disabled={!!busy} onClick={() => view === "settings" ? dismiss() : openSettings()} />
         <ChromeButtons />
       </footer>

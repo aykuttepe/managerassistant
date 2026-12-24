@@ -14,6 +14,9 @@ export const passThrough = async (on: boolean) => {
 };
 export const onTaskEvent = <T,>(fn: (event: T) => void) =>
   listen<T>("task-event", event => fn(event.payload));
+// Acil durdurma kısayolu duraklatılmış görevi de siler; kimliği bildirilir.
+export const onTaskStopped = (fn: (taskId: string) => void) =>
+  listen<string>("task-stopped", event => fn(event.payload));
 
 export type Layout = "bar" | "panel" | "developer";
 type Anchor = { center: number; bottom: number };

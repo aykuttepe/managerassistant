@@ -198,6 +198,17 @@ pub fn check_openai_endpoint(base_url: &str) -> AppResult<Url> {
     Ok(url)
 }
 
+pub fn check_deepseek_endpoint(base_url: &str) -> AppResult<Url> {
+    let url = Url::parse(base_url)
+        .map_err(|e| AppError::Config(format!("geçersiz adres '{base_url}': {e}")))?;
+    if url.scheme() != "https" || url.host_str() != Some("api.deepseek.com") {
+        return Err(AppError::Policy(
+            "DeepSeek profili yalnızca https://api.deepseek.com adresine bağlanabilir".into(),
+        ));
+    }
+    Ok(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,6 +343,9 @@ mod tests {
         assert!(check_openai_endpoint("https://api.openai.com/v1").is_ok());
         assert!(check_openai_endpoint("http://api.openai.com/v1").is_err());
         assert!(check_openai_endpoint("https://api.openai.com.evil.io/v1").is_err());
+        assert!(check_deepseek_endpoint("https://api.deepseek.com").is_ok());
+        assert!(check_deepseek_endpoint("http://api.deepseek.com").is_err());
+        assert!(check_deepseek_endpoint("https://api.deepseek.com.evil.io").is_err());
     }
 
     #[test]

@@ -31,7 +31,9 @@ pub fn run() {
             commands::test_connection,
             commands::propose_step,
             commands::cancel_task,
+            commands::pause_task,
             commands::run_task,
+            commands::resume_task,
         ])
         .run(tauri::generate_context!())
         .expect("uygulama çalıştırılamadı");
