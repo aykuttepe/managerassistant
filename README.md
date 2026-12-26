@@ -2,9 +2,9 @@
 
 Plan: [ManagerAssistant-Plan.md](ManagerAssistant-Plan.md). Yazılı veya sesli Türkçe komutu masaüstünde adım adım uygular; her model önerisi uygulanmadan önce yerelde doğrulanır.
 
-- **Otonom görev** — Yerel modelle çalışır (en fazla 12 adım, 120 sn). Hedef pencere otomatik seçilir; yükseltilmiş pencereler ve parola alanları kapsam dışıdır.
+- **Otonom görev** — Yerel modelle çalışır (en fazla 12 adım, 180 sn). Hedef pencere otomatik seçilir; yükseltilmiş pencereler ve parola alanları kapsam dışıdır. Ajan aradığı bilgiyi açık pencerelerde kendisi arar; metin vermeyen pencerenin görüntüsünü yerel modele okutur (görüntü okuyabilen model gerekir, görüntü buluta gönderilmez).
 - **Müdahale** — Fareyi oynatmak, bir tuşa basmak veya bas-konuş görevi duraklatır. Ek talimat ya da ajanın sorusuna yanıt yazılıp Enter ile sürdürülür; 10 dakika içinde sürdürülmeyen görev düşer. Durdurma kısayolu görevi bitirir.
-- **Bulut (OpenAI, DeepSeek)** — Salt okunur, önizlemeli tek adım. `MA_ALLOW_CLOUD_AGENT=1` bulutta otonom görevi açar; her adımda ekran içeriği sağlayıcıya gittiği için yalnızca sentetik verili test ortamında kullanılmalıdır.
+- **Bulut (OpenAI, DeepSeek)** — Salt okunur, önizlemeli tek adım. `MA_ALLOW_CLOUD_AGENT=1` bulutta otonom görevi açar; her adımda ekran içeriği, ajan pencereleri taradığında da açık pencerelerin metin özeti sağlayıcıya gittiği için yalnızca sentetik verili test ortamında kullanılmalıdır.
 
 ## Yapı
 

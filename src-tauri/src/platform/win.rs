@@ -58,6 +58,18 @@ pub fn spawn_worker(rx: Receiver<Request>) -> AppResult<()> {
                             Request::Inspect { hwnd, reply } => {
                                 let _ = reply.send(inspect(&automation, hwnd));
                             }
+                            Request::Capture { hwnd, reply } => {
+                                let images = inspect(&automation, hwnd).and_then(|snap| {
+                                    let passwords: Vec<Rect> = snap
+                                        .nodes
+                                        .iter()
+                                        .filter(|n| n.is_password)
+                                        .map(|n| n.rect)
+                                        .collect();
+                                    super::shot::capture(to_hwnd(hwnd), &passwords)
+                                });
+                                let _ = reply.send(images);
+                            }
                             Request::Act {
                                 hwnd,
                                 pid,

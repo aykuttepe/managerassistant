@@ -26,6 +26,25 @@ pub fn request_body(model: &str, system: &str, user: &str, schema: &Value) -> Va
     })
 }
 
+/// Pencere görüntüsünü satır listesine çeviren istek.
+pub fn image_body(model: &str, system: &str, png: &[u8]) -> Value {
+    use base64::Engine;
+    let data = base64::engine::general_purpose::STANDARD.encode(png);
+    let schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["lines"],
+        "properties": { "lines": { "type": "array", "items": { "type": "string" } } }
+    });
+    let mut body = request_body(model, system, "", &schema);
+    body["messages"][1]["content"] = json!([
+        { "type": "text", "text": "Bu penceredeki metni aktar." },
+        { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{data}") } }
+    ]);
+    body["max_tokens"] = json!(1500);
+    body
+}
+
 pub fn parse_response(body: &Value) -> AppResult<(String, Usage)> {
     let choice = &body["choices"][0];
     if choice["finish_reason"] == "length" {
@@ -60,10 +79,21 @@ pub async fn complete(
     schema: &Value,
     timeout: Duration,
 ) -> AppResult<(String, Usage)> {
+    let body = request_body(model, system, user, schema);
+    send(http, base, key, &body, timeout).await
+}
+
+pub async fn send(
+    http: &reqwest::Client,
+    base: &str,
+    key: Option<&str>,
+    body: &Value,
+    timeout: Duration,
+) -> AppResult<(String, Usage)> {
     let mut req = http
         .post(format!("{base}/chat/completions"))
         .timeout(timeout)
-        .json(&request_body(model, system, user, schema));
+        .json(body);
     if let Some(k) = key {
         req = req.bearer_auth(k);
     }

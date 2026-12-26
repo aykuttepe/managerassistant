@@ -25,8 +25,15 @@ const RESUME_GRACE_MS: u64 = 1_500;
 /// Uygulama penceresi bekleme denemeleri (×250 ms): adımda 10 sn, devamda 2 sn.
 const LAUNCH_WAIT_TRIES: u32 = 40;
 const SETTLE_WAIT_TRIES: u32 = 8;
-/// Modele gösterilen en fazla geçilebilir pencere sayısı.
-const MAX_WINDOW_CHOICES: usize = 8;
+/// Modele gösterilen en fazla geçilebilir pencere sayısı. Düşük sınır aranan pencereyi gizler.
+const MAX_WINDOW_CHOICES: usize = 24;
+/// `read_windows`: pencere başına özet uzunluğu ve toplam süre.
+const SURVEY_CHARS: usize = 600;
+const SURVEY_BUDGET: Duration = Duration::from_secs(20);
+/// `read_windows` sırasında görüntüsü okunan en fazla pencere (her biri iki model çağrısı).
+const MAX_SURVEY_IMAGES: usize = 2;
+/// UIA bundan az metin veriyorsa pencerenin görüntüsüne bakılır veya modele bu önerilir.
+const POOR_TEXT_CHARS: usize = 20;
 /// Görev açık bir pencere olmadan başladı: ekran boştur, ajan önce uygulama açar veya pencereye geçer.
 pub const NO_WINDOW: i64 = 0;
 
@@ -141,6 +148,8 @@ enum Pending {
         exe: String,
         before: HashSet<i64>,
         detail: String,
+        /// Yeni belge penceresi: önceki (kaynak) pencere değişmez.
+        new_document: bool,
     },
     Type {
         hwnd: i64,
@@ -166,6 +175,11 @@ struct Progress {
     /// Bu göreve eklenmiş ek talimat sayısı.
     instructions: u32,
     pending: Option<Pending>,
+    /// `read_windows` sonucu: pencere → (süreç, içerik özeti).
+    survey: HashMap<i64, (u32, String)>,
+    /// Görüntüsü okunan pencereler ve satırları; sonraki gözlemlere eklenir. Pencerede eylem
+    /// yapılınca düşer, çünkü içerik değişmiş olabilir.
+    screens: HashMap<i64, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -700,6 +714,7 @@ impl AppState {
         // Bu adım için art arda reddedilen öneriler ve gerekçeleri. Modele hepsi birlikte gider:
         // sıcaklık 0'da aynı prompt aynı yanlış öneriyi üretir.
         let mut rejected: Vec<String> = Vec::new();
+        let can_read_screen = cfg!(windows) && !profile.kind.is_cloud();
         let (mut hwnd, mut previous, mut feedback, pending) = {
             let mut p = progress.lock().unwrap_or_else(|p| p.into_inner());
             (p.hwnd, p.previous, p.notice.take(), p.pending.take())
@@ -723,6 +738,10 @@ impl AppState {
                 p.rounds
             };
             event(step, "observe", "pencere okunuyor".into());
+            let (survey, screens) = {
+                let p = progress.lock().unwrap_or_else(|p| p.into_inner());
+                (p.survey.clone(), p.screens.clone())
+            };
             let obs = if hwnd == NO_WINDOW {
                 Observation {
                     id: self.lock().next_id("obs"),
@@ -735,11 +754,11 @@ impl AppState {
                     elapsed_ms: 0,
                 }
             } else {
-                self.observe(hwnd).await?
+                self.look(hwnd, &screens).await?
             };
             // Önceki pencere kapanmış olabilir; o durumda yalnızca güncel pencere gösterilir.
             let prev_obs = match previous {
-                Some(p) => self.observe(p).await.ok(),
+                Some(p) => self.look(p, &screens).await.ok(),
                 None => None,
             };
             let mut mem = memory();
@@ -747,12 +766,24 @@ impl AppState {
             mem.facts = platform::local_now()
                 .map(|(date, weekday, time)| agent::time_facts(&date, weekday, &time))
                 .unwrap_or_default();
-            if let Some(f) = feedback.take() {
-                mem.history.push(f);
-            }
+            mem.feedback = feedback.take();
             // Kapanan pencereler seçimden düşsün; liste her adımda güncel izinli pencerelerden kurulur.
             self.list_windows().await?;
             mem.windows = self.window_choices(hwnd);
+            for w in &mut mem.windows {
+                w.content = survey
+                    .get(&w.hwnd)
+                    .filter(|(pid, _)| *pid == w.pid)
+                    .map(|(_, text)| text.clone());
+            }
+            mem.screen_read = screens.contains_key(&hwnd);
+            mem.screen_unavailable = !can_read_screen;
+            mem.process = self
+                .lock()
+                .selected
+                .get(&hwnd)
+                .map(|w| w.process_name.clone())
+                .unwrap_or_default();
 
             event(step, "think", "model düşünüyor".into());
             let asked = Instant::now();
@@ -762,7 +793,7 @@ impl AppState {
                 profile,
                 agent::AGENT_PROMPT,
                 &user,
-                &agent::agent_schema(),
+                &agent::agent_schema(&mem),
             )
             .await?;
             let thought_ms = asked.elapsed().as_millis();
@@ -799,7 +830,8 @@ impl AppState {
                         seen.push((w.hwnd, o));
                     }
                 }
-                if let Err(errors) = agent::check_finish(facts, &expect, &obs, &written, &seen) {
+                if let Err(mut errors) = agent::check_finish(facts, &expect, &obs, &written, &seen) {
+                    errors.extend(agent::unwritten_hint(&expect, &mem, &obs, prev_obs.as_ref()));
                     checked = Err(errors);
                 }
             }
@@ -812,10 +844,7 @@ impl AppState {
                     event(step, "rejected", format!("{why} · öneri: {}", proposal.trim()));
                     match on_rejection(&mut rejected, proposal.trim(), &why) {
                         Ok(note) => {
-                            feedback = Some(match agent::finish_hint(&obs, &mem.written) {
-                                Some(hint) => format!("{note}. {hint}"),
-                                None => note,
-                            });
+                            feedback = Some(note);
                             continue;
                         }
                         Err(question) => {
@@ -850,6 +879,16 @@ impl AppState {
                 Ok(a) => a,
                 Err(errors) => reject!(errors.join("; ")),
             };
+            if matches!(
+                action,
+                AgentStep::Click { .. } | AgentStep::TypeText { .. } | AgentStep::PressKeys { .. }
+            ) {
+                progress
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .screens
+                    .remove(&hwnd);
+            }
             let detail = action.describe();
             let pid = self.window_pid(hwnd)?;
             match action {
@@ -868,11 +907,57 @@ impl AppState {
                         .push(detail);
                     return Ok(("asked", question));
                 }
+                AgentStep::ReadWindows => {
+                    let reader = can_read_screen.then_some(profile);
+                    let (found, images) = self.survey(&mem.windows, goal, reader).await;
+                    record(detail.clone(), vec![]);
+                    let mut p = progress.lock().unwrap_or_else(|p| p.into_inner());
+                    p.survey.extend(found);
+                    p.screens.extend(images);
+                }
+                AgentStep::ReadScreen => {
+                    // Boş veya alınamayan görüntü de sonuçtur: geçmişe yazılır ve bu pencere için bir
+                    // daha sunulmaz. Reddedilseydi model aynı eylemi yineleyip takılırdı.
+                    let read = match self.uia.capture(hwnd).await {
+                        Ok(images) => providers::read_image(&self.http, profile, &images).await,
+                        Err(e) => Err(e),
+                    };
+                    let (note, lines) = match read {
+                        Ok(lines) if !lines.is_empty() => (detail.clone(), lines),
+                        Ok(_) => (
+                            "hedef pencerenin görüntüsünde okunabilir metin yok; aranan bilgi \
+                             burada değil"
+                                .into(),
+                            vec![],
+                        ),
+                        // Görüntü desteklemeyen model de (Provider) burada görevi bitirmez.
+                        Err(e) if recoverable(&e) || matches!(e, AppError::Provider(_)) => (
+                            format!("hedef pencerenin görüntüsü okunamadı ({e})"),
+                            vec![],
+                        ),
+                        Err(e) => return Err(e),
+                    };
+                    record(note, vec![]);
+                    progress
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .screens
+                        .insert(hwnd, lines);
+                }
                 AgentStep::Extract { items } => {
                     let saved = items.into_iter().map(|i| (i.label, i.value)).collect();
                     record(detail.clone(), saved);
                 }
-                AgentStep::LaunchApp { exe, .. } => {
+                action @ (AgentStep::LaunchApp { .. } | AgentStep::NewDocument { .. }) => {
+                    let (exe, input, new_document) = match action {
+                        AgentStep::NewDocument { exe, combo } => {
+                            (exe, InputAction::PressKeys { combo }, true)
+                        }
+                        AgentStep::LaunchApp { exe, .. } => {
+                            (exe.clone(), InputAction::Launch { exe }, false)
+                        }
+                        _ => unreachable!(),
+                    };
                     let before: HashSet<i64> = self
                         .uia
                         .list_windows()
@@ -885,17 +970,9 @@ impl AppState {
                             exe: exe.clone(),
                             before: before.clone(),
                             detail: detail.clone(),
+                            new_document,
                         });
-                    attempt!(
-                        self.uia
-                            .act(
-                                hwnd,
-                                pid,
-                                InputAction::Launch { exe: exe.clone() },
-                                flag.clone(),
-                            )
-                            .await
-                    );
+                    attempt!(self.uia.act(hwnd, pid, input, flag.clone()).await);
                     // Yeni pencere yükseltilmiş çıkarsa (Policy) ona dokunulmaz; model başka yol dener.
                     let (next, title) = match self
                         .wait_new_window(&exe, &before, LAUNCH_WAIT_TRIES)
@@ -907,7 +984,9 @@ impl AppState {
                         }
                         other => attempt!(other),
                     };
-                    previous = (hwnd != NO_WINDOW).then_some(hwnd);
+                    if !new_document {
+                        previous = (hwnd != NO_WINDOW).then_some(hwnd);
+                    }
                     hwnd = next;
                     record(format!("{detail}; yeni hedef pencere '{title}'"), vec![]);
                     let mut p = progress.lock().unwrap_or_else(|p| p.into_inner());
@@ -1024,6 +1103,73 @@ impl AppState {
         )))
     }
 
+    /// Pencereyi okur; görüntüsü daha önce okunduysa o satırları da ekler.
+    async fn look(&self, hwnd: i64, screens: &HashMap<i64, Vec<String>>) -> AppResult<Observation> {
+        let mut obs = self.observe(hwnd).await?;
+        if let Some(lines) = screens.get(&hwnd) {
+            observation::add_screen_text(&mut obs, lines);
+        }
+        Ok(obs)
+    }
+
+    /// İzinli açık pencerelerin içerik özeti ve okunan görüntü satırları. Metin vermeyen
+    /// pencerelerden başlığı amaca en yakın birkaçı görüntüden okunur (`reader`: yerel model; bulutta
+    /// `None`). Hepsini okumak çok yavaş olurdu: kalanlar için modele oraya geçip görüntüsüne
+    /// bakabileceği söylenir.
+    async fn survey(
+        &self,
+        windows: &[agent::WindowChoice],
+        goal: &str,
+        reader: Option<&Profile>,
+    ) -> (HashMap<i64, (u32, String)>, HashMap<i64, Vec<String>>) {
+        const NO_TEXT: &str =
+            "(metin alınamadı; başlığı ilgiliyse switch_window ile geç, sonra read_target_image)";
+        let started = Instant::now();
+        let mut found = HashMap::new();
+        let mut poor = Vec::new();
+        for w in windows {
+            let mut text = String::new();
+            if started.elapsed() < SURVEY_BUDGET
+                && self.set_window_selected(w.hwnd, true).is_ok()
+                && let Ok(obs) = self.observe(w.hwnd).await
+            {
+                text = observation::digest(&obs, SURVEY_CHARS);
+                if text.chars().count() < POOR_TEXT_CHARS {
+                    poor.push((w, obs));
+                }
+            }
+            if text.chars().count() < POOR_TEXT_CHARS {
+                text = format!("{text} {NO_TEXT}").trim().to_string();
+            }
+            found.insert(w.hwnd, (w.pid, text));
+        }
+        let mut screens = HashMap::new();
+        let Some(profile) = reader else {
+            return (found, screens);
+        };
+        poor.sort_by_key(|(w, _)| std::cmp::Reverse(agent::title_relevance(goal, &w.title)));
+        for (w, mut obs) in poor {
+            if screens.len() >= MAX_SURVEY_IMAGES || started.elapsed() >= SURVEY_BUDGET {
+                break;
+            }
+            // Okunamayan pencere (küçültülmüş, çok büyük, görüntü desteklemeyen model) ipucuyla kalır.
+            let Ok(images) = self.uia.capture(w.hwnd).await else {
+                continue;
+            };
+            let Ok(lines) = providers::read_image(&self.http, profile, &images).await else {
+                continue;
+            };
+            observation::add_screen_text(&mut obs, &lines);
+            let mut text = observation::digest(&obs, SURVEY_CHARS);
+            if text.is_empty() {
+                text = "(görüntüsünde de okunabilir metin yok)".into();
+            }
+            found.insert(w.hwnd, (w.pid, text));
+            screens.insert(w.hwnd, lines);
+        }
+        (found, screens)
+    }
+
     /// Ajanın geçebileceği pencereler: listedeki (görünür, kendi penceremiz hariç) ve politikadan
     /// geçen (yükseltilmiş/yetkisi belirsiz değil) tüm pencereler, şimdiki hedef dışında. Elle seçim
     /// gerekmez. Sıra başlığa göredir ki kimlikler adımlar arasında mümkün olduğunca aynı kalsın.
@@ -1045,6 +1191,7 @@ impl AppState {
                 pid: w.pid,
                 title: w.title,
                 process: w.process_name,
+                content: None,
             })
             .collect()
     }
@@ -1062,9 +1209,12 @@ impl AppState {
                 exe,
                 before,
                 detail,
+                new_document,
             } => match self.wait_new_window(&exe, &before, SETTLE_WAIT_TRIES).await {
                 Ok((next, title)) => {
-                    *previous = (*hwnd != NO_WINDOW).then_some(*hwnd);
+                    if !new_document {
+                        *previous = (*hwnd != NO_WINDOW).then_some(*hwnd);
+                    }
                     *hwnd = next;
                     let mut p = progress.lock().unwrap_or_else(|p| p.into_inner());
                     p.memory
@@ -1200,8 +1350,12 @@ fn require_window(
     checked: Result<AgentStep, Vec<String>>,
 ) -> Result<AgentStep, Vec<String>> {
     match checked {
-        Ok(AgentStep::Click { .. } | AgentStep::TypeText { .. } | AgentStep::PressKeys { .. })
-            if hwnd == NO_WINDOW =>
+        Ok(
+            AgentStep::Click { .. }
+            | AgentStep::TypeText { .. }
+            | AgentStep::PressKeys { .. }
+            | AgentStep::ReadScreen,
+        ) if hwnd == NO_WINDOW =>
         {
             Err(vec![
                 "açık pencere yok: önce launch_app ile uygulamayı aç veya switch_window ile pencereye geç"
@@ -1324,6 +1478,9 @@ mod live {
     }
 
     /// Pencereyi arayüzle aynı yoldan seçer ve okur; politika reddederse test başarısız olur.
+    const PAINTED_TITLE: &str = "Lisans Hatası";
+    const PAINTED_CODE: &str = "0xC004F074";
+
     async fn select_and_observe(state: &AppState, title: &str) -> Observation {
         let windows = state.list_windows().await.expect("pencere listesi");
         let w = windows
@@ -1562,6 +1719,142 @@ mod live {
         let obs = s.observe(np).await.expect("Not Defteri gözlemi");
         assert_eq!(notepads, 1, "yeni Not Defteri açılmamalıydı");
         assert!(contains_text(&obs, ERROR_CODE), "açık Not Defteri'nde hata kodu yok");
+        assert_eq!(out.status, "finished", "{}", out.message);
+    }
+
+    /// Metni UIA'da görünmeyen (boyanmış) pencere yalnızca ekran görüntüsünden okunabilir.
+    /// Önce `fake-error-window.ps1 -Painted` açılmalıdır. Yerel model görüntü okuyabilmelidir.
+    #[tokio::test]
+    #[ignore]
+    async fn live_screen_text_from_painted_window() {
+        let s = state();
+        let list = s.list_windows().await.expect("pencere listesi");
+        let w = list
+            .iter()
+            .find(|w| w.info.title == PAINTED_TITLE)
+            .expect("boyalı pencere açık değil");
+        s.set_window_selected(w.info.hwnd, true).expect("seçim");
+        let plain = s.observe(w.info.hwnd).await.expect("gözlem");
+        assert!(!contains_text(&plain, PAINTED_CODE), "metin zaten UIA'da var");
+        let images = s.uia.capture(w.info.hwnd).await.expect("yakalama");
+        eprintln!("PNG {} + {} bayt", images[0].len(), images[1].len());
+        let lines = providers::read_image(&s.http, &lmstudio_profile(), &images)
+            .await
+            .expect("görüntü okuma");
+        let seen = s
+            .look(w.info.hwnd, &HashMap::from([(w.info.hwnd, lines)]))
+            .await
+            .expect("gözlem");
+        for t in &seen.targets {
+            eprintln!("{} {} {:?}", t.id, t.control_type, t.name);
+        }
+        assert!(contains_text(&seen, PAINTED_CODE), "kod görüntüden okunamadı");
+    }
+
+    /// VM'de takılan komut birebir: "ekrandaki" denince ajan hedef pencerede kalmamalı.
+    #[tokio::test]
+    #[ignore]
+    async fn live_agent_searches_beyond_target_window() {
+        let s = state();
+        let (np, _) = open_notepad(&s).await;
+        let emit = |e: TaskEvent| eprintln!("[{}] {:<8} {}", e.step, e.phase, e.detail);
+        let out = s
+            .run_task(
+                lmstudio_profile(),
+                "ekrandaki hatayı bul, not defterine yaz ama kaydetme".into(),
+                np,
+                &emit,
+            )
+            .await
+            .expect("görev başlatılamadı");
+        eprintln!("{out:#?}");
+        let obs = s.observe(np).await.expect("Not Defteri gözlemi");
+        assert!(contains_text(&obs, ERROR_CODE), "Not Defteri'nde hata kodu yok");
+        assert_eq!(out.status, "finished", "{}", out.message);
+    }
+
+    /// Uçtan uca: hata yalnızca görüntüde; ajan pencereyi bulup okumalı ve Not Defteri'ne yazmalı.
+    #[tokio::test]
+    #[ignore]
+    async fn live_agent_reads_painted_error() {
+        let s = state();
+        let (np, _) = open_notepad(&s).await;
+        let emit = |e: TaskEvent| eprintln!("[{}] {:<8} {}", e.step, e.phase, e.detail);
+        let out = s
+            .run_task(
+                lmstudio_profile(),
+                "Lisans hatasının kodunu bul, Not Defteri'ne yaz, kaydetme".into(),
+                np,
+                &emit,
+            )
+            .await
+            .expect("görev başlatılamadı");
+        eprintln!("{out:#?}");
+        let obs = s.observe(np).await.expect("Not Defteri gözlemi");
+        assert!(contains_text(&obs, PAINTED_CODE), "Not Defteri'nde kod yok");
+        assert_eq!(out.status, "finished", "{}", out.message);
+    }
+
+    /// Görev hata penceresinden değil, boş Not Defteri'nden başlar: ajan hatayı açık pencereler
+    /// arasında kendisi bulmalı, kodu okuyup geri dönmeli ve yazmalı.
+    #[tokio::test]
+    #[ignore]
+    async fn live_agent_finds_error_window_itself() {
+        let s = state();
+        let (np, _) = open_notepad(&s).await;
+        let emit = |e: TaskEvent| eprintln!("[{}] {:<8} {}", e.step, e.phase, e.detail);
+        let out = s
+            .run_task(
+                lmstudio_profile(),
+                "Ekrandaki hatayı bul, hata kodunu Not Defteri'ne yaz, kaydetme".into(),
+                np,
+                &emit,
+            )
+            .await
+            .expect("görev başlatılamadı");
+        eprintln!("{out:#?}");
+        let obs = s.observe(np).await.expect("Not Defteri gözlemi");
+        assert!(contains_text(&obs, ERROR_CODE), "Not Defteri'nde hata kodu yok");
+        assert_eq!(out.status, "finished", "{}", out.message);
+    }
+
+    /// Açık Not Defteri doluyken ajan ona dokunmaz, yeni boş pencere açıp oraya yazar.
+    #[tokio::test]
+    #[ignore]
+    async fn live_agent_writes_beside_full_document() {
+        const EXISTING: &str = "Eski not 42";
+        let s = state();
+        let (full, blank) = open_notepad(&s).await;
+        type_into(&s, full, document(&blank).rect, EXISTING).await;
+        let windows = s.list_windows().await.expect("pencere listesi");
+        let w = windows
+            .iter()
+            .find(|w| w.info.title == TITLE)
+            .unwrap_or_else(|| panic!("'{TITLE}' penceresi açık değil"));
+        let emit = |e: TaskEvent| eprintln!("[{}] {:<8} {}", e.step, e.phase, e.detail);
+        let out = s
+            .run_task(
+                lmstudio_profile(),
+                "Hata kodunu Not Defteri'ne yaz, kaydetme".into(),
+                w.info.hwnd,
+                &emit,
+            )
+            .await
+            .expect("görev başlatılamadı");
+        eprintln!("{out:#?}");
+        let old = s.observe(full).await.expect("eski belge");
+        assert!(contains_text(&old, EXISTING), "eski belge değişti");
+        assert!(!contains_text(&old, ERROR_CODE), "eski belgeye yazıldı");
+        let list = s.list_windows().await.expect("pencere listesi");
+        let new = list
+            .iter()
+            .find(|w| {
+                w.info.process_name.eq_ignore_ascii_case("notepad.exe") && w.info.hwnd != full
+            })
+            .expect("yeni Not Defteri penceresi yok");
+        s.set_window_selected(new.info.hwnd, true).unwrap();
+        let obs = s.observe(new.info.hwnd).await.expect("yeni belge");
+        assert!(contains_text(&obs, ERROR_CODE), "yeni belgede hata kodu yok");
         assert_eq!(out.status, "finished", "{}", out.message);
     }
 

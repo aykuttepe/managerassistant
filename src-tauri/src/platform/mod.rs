@@ -14,6 +14,8 @@ use crate::observation::{RawNode, Rect, WindowInfo};
 #[cfg(windows)]
 mod input;
 #[cfg(windows)]
+mod shot;
+#[cfg(windows)]
 mod win;
 
 /// Uygulanacak tek giriş eylemi. Koordinatlar gözlemden gelir; uygulamadan hemen önce
@@ -78,6 +80,11 @@ pub enum Request {
         hwnd: i64,
         reply: oneshot::Sender<AppResult<RawSnapshot>>,
     },
+    /// Pencerenin görüntüsü (PNG, 1x ve 2x); parola alanları karartılır.
+    Capture {
+        hwnd: i64,
+        reply: oneshot::Sender<AppResult<[Vec<u8>; 2]>>,
+    },
     Act {
         hwnd: i64,
         pid: u32,
@@ -116,6 +123,7 @@ impl UiaHandle {
                 match req {
                     Request::ListWindows(r) => drop(r.send(Err(err()))),
                     Request::Inspect { reply, .. } => drop(reply.send(Err(err()))),
+                    Request::Capture { reply, .. } => drop(reply.send(Err(err()))),
                     Request::Act { reply, .. } => drop(reply.send(Err(err()))),
                 }
             }
@@ -147,6 +155,11 @@ impl UiaHandle {
 
     pub async fn inspect(&self, hwnd: i64) -> AppResult<RawSnapshot> {
         self.call(|reply| Request::Inspect { hwnd, reply }, INSPECT_TIMEOUT)
+            .await
+    }
+
+    pub async fn capture(&self, hwnd: i64) -> AppResult<[Vec<u8>; 2]> {
+        self.call(|reply| Request::Capture { hwnd, reply }, INSPECT_TIMEOUT)
             .await
     }
 

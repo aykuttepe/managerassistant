@@ -76,6 +76,8 @@ if ($model) {
     $r.agent = Invoke-AgentTest 'live_agent_writes_error_code' $cred
     # Ayrı süreç: önceki testin açtığı Not Defteri kapatılır, pencere sayımı temiz başlar.
     $r.switch = Invoke-AgentTest 'live_agent_writes_into_open_window' $cred
+    $r.beside = Invoke-AgentTest 'live_agent_writes_beside_full_document' $cred
+    $r.finds = Invoke-AgentTest 'live_agent_finds_error_window_itself' $cred
 }
 Stop-FakeWindows
 $r | ConvertTo-Json | Set-Content -Encoding utf8 "$out\agent-done.json"
